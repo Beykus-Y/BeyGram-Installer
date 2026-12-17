@@ -70,6 +70,7 @@ Start with #1, then #2. Stages #3 and #4 may proceed in parallel after the signi
 
 - [Architecture](docs/ARCHITECTURE.md), [signing and renewal](docs/SIGNING.md), and [platform compatibility](docs/COMPATIBILITY.md)
 - [Build and verification](docs/BUILD.md), [security](docs/SECURITY.md), and [licensing](docs/LICENSES.md)
+- [Offline update feed verifier](docs/UPDATE_FEED.md) (metadata and byte verification only)
 - [MVP 0 report](docs/MVP0_REPORT.md) and [handoff](docs/HANDOFF.md)
 
 See [Issues](https://github.com/Beykus-Y/BeyGram-Installer/issues) for Russian-language implementation requirements and acceptance criteria.
