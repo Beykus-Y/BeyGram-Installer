@@ -4,11 +4,12 @@ use reqwest::header::HeaderValue;
 
 use crate::Error;
 
-/// Wire-level library logs can include request bodies, tokens and pairing keys.
+/// Dependency logs can contain private payloads or local paths at any level.
 fn allow_target(target: &str) -> bool {
     !matches!(
         target.split("::").next().unwrap_or(target),
-        "dbus_secret_service"
+        "apple_codesign"
+            | "dbus_secret_service"
             | "h2"
             | "hyper"
             | "hyper_util"
@@ -47,6 +48,26 @@ pub(crate) fn sensitive_header(value: &str) -> Result<HeaderValue, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_dependency_targets_are_blocked_but_local_stages_still_log() {
+        for target in [
+            "apple_codesign",
+            "apple_codesign::signing",
+            "apple_codesign::bundle_signing::nested",
+        ] {
+            assert!(!allow_target(target), "{target}");
+        }
+        for target in [
+            "plumeimpactor::refresh",
+            "plumeimpactor::screen",
+            "plume_utils::signer",
+            "plume_core::developer",
+            "apple_codesign_helpers::summary",
+        ] {
+            assert!(allow_target(target), "{target}");
+        }
+    }
 
     #[test]
     fn wire_logs_are_blocked_and_secret_header_debug_is_redacted() {

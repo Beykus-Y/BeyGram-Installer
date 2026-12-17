@@ -42,6 +42,9 @@ IDs, app/device names, package paths, device IDs, URLs, tokens, key text or
 pairing data into refresh logs or desktop notifications. Certificate quota
 error 7460 remains distinct and directs the user to the team owner. The shared
 signer no longer logs bundle paths, and certificate parsing logs no PEM label.
+The shared GUI/CLI logger filters the `apple_codesign` dependency target and
+its submodules at every level because its stock INFO and WARN records print
+local signing paths. First-party refresh stage and failure messages still log.
 
 This is a local reporting boundary, not a global logger audit. It adds no log
 file, export or upload, changes no install/refresh decisions, and does not
