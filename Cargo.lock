@@ -5750,6 +5750,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plume_feed"
+version = "2.7.3"
+dependencies = [
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "url",
+]
+
+[[package]]
 name = "plume_gestalt"
 version = "2.7.3"
 

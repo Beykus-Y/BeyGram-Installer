@@ -1,0 +1,15 @@
+[package]
+name = "plume_feed"
+description = "Offline verification for BeyGram Installer signed update metadata"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hex.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url = "2.5"
