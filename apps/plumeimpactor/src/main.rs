@@ -18,7 +18,8 @@ mod subscriptions;
 mod tray;
 
 pub const APP_NAME: &str = "Impactor";
-pub const APP_NAME_VERSIONED: &str = concat!("Impactor", " - Version ", env!("CARGO_PKG_VERSION"));
+// Keep APP_NAME stable for single-instance and autostart registration.
+const DISPLAY_NAME: &str = "BeyGram Installer";
 
 fn main() -> iced::Result {
     plume_core::init_logging();
@@ -111,7 +112,7 @@ fn run_daemon() -> iced::Result {
         screen::Impactor::view,
     )
     .subscription(screen::Impactor::subscription)
-    .title(APP_NAME_VERSIONED)
+    .title(DISPLAY_NAME)
     .theme(appearance::PlumeTheme::default().to_iced_theme())
     .settings(defaults::default_settings())
     .run()

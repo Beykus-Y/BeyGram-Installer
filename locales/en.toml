@@ -1,5 +1,10 @@
 _language_name = "English"
 
+welcome_without_device = "You can open a package before connecting a device."
+welcome_review_package = "Open a package to review its details before installing."
+welcome_upstream_source = "Impactor source"
+welcome_upstream_support = "Support Impactor"
+
 install = "Install"
 export = "Export"
 drag_and_drop = "Drag & drop an IPA here"

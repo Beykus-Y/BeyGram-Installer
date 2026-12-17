@@ -862,7 +862,7 @@ impl Impactor {
 
     fn view_current_screen(&self, has_device: bool) -> Element<'_, Message> {
         match &self.current_screen {
-            ImpactorScreen::Main(screen) => screen.view().map(Message::MainScreen),
+            ImpactorScreen::Main(screen) => screen.view(has_device).map(Message::MainScreen),
             ImpactorScreen::Utilities(screen) => screen.view().map(Message::UtilitiesScreen),
             ImpactorScreen::Settings(screen) => screen
                 .view(&self.account_store, &self.selected_locale)
@@ -877,10 +877,6 @@ impl Impactor {
     fn view_top_bar(&self) -> Element<'_, Message> {
         let device_names: Vec<String> = self.devices.iter().map(|d| d.to_string()).collect();
         let selected_device_name = self.selected_device.as_ref().map(|d| d.to_string());
-        let placeholder_str = selected_device_name
-            .as_ref()
-            .map(String::as_str)
-            .unwrap_or("No Device");
 
         let right_button = if matches!(self.current_screen, ImpactorScreen::Settings(_)) {
             button(appearance::icon(appearance::CHEVRON_BACK))
@@ -905,7 +901,7 @@ impl Impactor {
                     Message::ComboBoxSelected
                 )
                 .style(appearance::s_pick_list)
-                .placeholder(placeholder_str)
+                .placeholder(rust_i18n::t!("utilities_no_device_connected").into_owned())
                 .width(250),
                 right_button
             ]

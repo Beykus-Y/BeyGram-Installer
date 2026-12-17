@@ -7,7 +7,7 @@ use crate::appearance;
 use std::sync::OnceLock;
 
 const INSTALL_IMAGE: &[u8] = include_bytes!("./general.png");
-const INSTALL_IMAGE_HEIGHT: f32 = 130.0;
+const INSTALL_IMAGE_HEIGHT: f32 = 84.0;
 const GITHUB_URL: &str = "https://github.com/claration/Impactor";
 const DONATE_URL: &str = "https://github.com/sponsors/claration";
 
@@ -79,17 +79,21 @@ impl GeneralScreen {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, has_device: bool) -> Element<'_, Message> {
         static INSTALL_IMAGE_HANDLE: OnceLock<image::Handle> = OnceLock::new();
         let image_handle =
             INSTALL_IMAGE_HANDLE.get_or_init(|| image::Handle::from_bytes(INSTALL_IMAGE));
 
         let screen_content = column![
-            container(text("")).height(appearance::THEME_PADDING * 2.0),
             image(image_handle.clone()).height(INSTALL_IMAGE_HEIGHT),
-            text(t!("drag_and_drop"))
-                .size(appearance::THEME_FONT_SIZE + 7.0)
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.3))
+            text(crate::DISPLAY_NAME).size(28),
+            text(t!("drag_and_drop")).size(16),
+            text(if has_device {
+                t!("welcome_review_package")
+            } else {
+                t!("welcome_without_device")
+            })
+            .align_x(Center)
         ]
         .spacing(10)
         .align_x(Center);
@@ -97,14 +101,14 @@ impl GeneralScreen {
         let footer_links = row![
             button(appearance::icon_text(
                 appearance::STAR,
-                t!("star_us"),
+                t!("welcome_upstream_source"),
                 Some(Color::from_rgb(1.0, 0.75, 0.8)),
             ))
             .on_press(Message::OpenGitHub)
             .style(iced::widget::button::text),
             button(appearance::icon_text(
                 appearance::STAR,
-                t!("donate"),
+                t!("welcome_upstream_support"),
                 Some(Color::from_rgb(1.0, 0.75, 0.8)),
             ))
             .on_press(Message::OpenDonate)
