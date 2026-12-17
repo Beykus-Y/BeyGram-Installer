@@ -1,6 +1,7 @@
 use iced::widget::{button, column, container, image, row, text};
 use iced::{Center, Color, Element, Fill, Task};
-use plume_utils::Package;
+use idevice::usbmuxd::Connection;
+use plume_utils::{Device, Package};
 use rust_i18n::t;
 
 use crate::appearance;
@@ -79,7 +80,7 @@ impl GeneralScreen {
         }
     }
 
-    pub fn view(&self, has_device: bool) -> Element<'_, Message> {
+    pub fn view(&self, target: Option<&Device>) -> Element<'_, Message> {
         static INSTALL_IMAGE_HANDLE: OnceLock<image::Handle> = OnceLock::new();
         let image_handle =
             INSTALL_IMAGE_HANDLE.get_or_init(|| image::Handle::from_bytes(INSTALL_IMAGE));
@@ -88,12 +89,13 @@ impl GeneralScreen {
             image(image_handle.clone()).height(INSTALL_IMAGE_HEIGHT),
             text(crate::DISPLAY_NAME).size(28),
             text(t!("drag_and_drop")).size(16),
-            text(if has_device {
+            text(if target.is_some() {
                 t!("welcome_review_package")
             } else {
                 t!("welcome_without_device")
             })
-            .align_x(Center)
+            .align_x(Center),
+            usb_onboarding(target)
         ]
         .spacing(10)
         .align_x(Center);
@@ -147,5 +149,76 @@ impl GeneralScreen {
         )
         .width(Fill)
         .into()
+    }
+}
+
+fn selected_target_uses_usb(target: Option<&Device>) -> bool {
+    target
+        .filter(|target| !target.is_mac)
+        .and_then(|target| target.usbmuxd_device.as_ref())
+        .is_some_and(|device| device.connection_type == Connection::Usb)
+}
+
+fn usb_onboarding(target: Option<&Device>) -> Element<'static, Message> {
+    let (heading, instructions) = if selected_target_uses_usb(target) {
+        (t!("welcome_usb_selected"), t!("welcome_usb_selected_help"))
+    } else {
+        (
+            t!("welcome_usb_not_selected"),
+            t!("welcome_usb_not_selected_help"),
+        )
+    };
+
+    container(
+        column![text(heading).size(14), text(instructions)]
+            .spacing(5)
+            .width(Fill),
+    )
+    .width(Fill)
+    .max_width(410)
+    .padding(12)
+    .style(container::rounded_box)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idevice::usbmuxd::UsbmuxdDevice;
+
+    fn target(transport: Option<Connection>, is_mac: bool) -> Device {
+        Device {
+            name: "Synthetic test target".into(),
+            udid: "synthetic".into(),
+            device_id: 1,
+            usbmuxd_device: transport.map(|connection_type| UsbmuxdDevice {
+                connection_type,
+                udid: "synthetic".into(),
+                device_id: 1,
+            }),
+            is_mac,
+        }
+    }
+
+    #[test]
+    fn only_a_selected_usb_transport_gets_the_usb_status() {
+        let usb = target(Some(Connection::Usb), false);
+        assert!(selected_target_uses_usb(Some(&usb)));
+        assert!(!selected_target_uses_usb(None));
+    }
+
+    #[test]
+    fn non_usb_and_missing_transport_still_show_connection_instructions() {
+        for target in [
+            target(
+                Some(Connection::Network(std::net::Ipv4Addr::LOCALHOST.into())),
+                false,
+            ),
+            target(Some(Connection::Unknown("unreported".into())), false),
+            target(None, false),
+            target(None, true),
+        ] {
+            assert!(!selected_target_uses_usb(Some(&target)));
+        }
     }
 }

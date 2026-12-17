@@ -852,24 +852,25 @@ impl Impactor {
                 .map(move |msg| Message::LoginWindowMessage(window_id, msg));
         }
 
-        let has_device = self.selected_device.is_some();
-        let screen_content = self.view_current_screen(has_device);
+        let screen_content = self.view_current_screen();
         let top_bar = self.view_top_bar();
         container(column(vec![top_bar, screen_content]).spacing(appearance::THEME_PADDING))
             .padding(appearance::THEME_PADDING)
             .into()
     }
 
-    fn view_current_screen(&self, has_device: bool) -> Element<'_, Message> {
+    fn view_current_screen(&self) -> Element<'_, Message> {
         match &self.current_screen {
-            ImpactorScreen::Main(screen) => screen.view(has_device).map(Message::MainScreen),
+            ImpactorScreen::Main(screen) => screen
+                .view(self.selected_device.as_ref())
+                .map(Message::MainScreen),
             ImpactorScreen::Utilities(screen) => screen.view().map(Message::UtilitiesScreen),
             ImpactorScreen::Settings(screen) => screen
                 .view(&self.account_store, &self.selected_locale)
                 .map(Message::SettingsScreen),
-            ImpactorScreen::Installer(screen) => {
-                screen.view(has_device).map(Message::InstallerScreen)
-            }
+            ImpactorScreen::Installer(screen) => screen
+                .view(self.selected_device.is_some())
+                .map(Message::InstallerScreen),
             ImpactorScreen::Progress(screen) => screen.view().map(Message::ProgressScreen),
         }
     }
