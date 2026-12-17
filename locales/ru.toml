@@ -1,5 +1,10 @@
 _language_name = "Русский"
 
+welcome_without_device = "Файл можно открыть и без подключённого устройства."
+welcome_review_package = "Откройте файл, чтобы посмотреть данные пакета до установки."
+welcome_upstream_source = "Код Impactor"
+welcome_upstream_support = "Поддержать Impactor"
+
 install = "Установить"
 export = "Экспорт"
 drag_and_drop = "Перетащите IPA сюда"
