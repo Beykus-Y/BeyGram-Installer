@@ -298,8 +298,7 @@ impl RefreshDaemon {
             .await
             .map_err(|_| RefreshFailure::RegisterDevice)?;
 
-        let bundle =
-            Bundle::new(app.path.clone()).map_err(|_| RefreshFailure::ReadBundle)?;
+        let bundle = Bundle::new(app.path.clone()).map_err(|_| RefreshFailure::ReadBundle)?;
 
         let options = SignerOptions {
             mode: SignerMode::Pem,
@@ -350,8 +349,7 @@ impl RefreshDaemon {
         session: &DeveloperSession,
         team_id: &str,
     ) -> Result<(), RefreshFailure> {
-        let bundle =
-            Bundle::new(app.path.clone()).map_err(|_| RefreshFailure::ReadBundle)?;
+        let bundle = Bundle::new(app.path.clone()).map_err(|_| RefreshFailure::ReadBundle)?;
 
         let options = SignerOptions {
             mode: SignerMode::Pem,
