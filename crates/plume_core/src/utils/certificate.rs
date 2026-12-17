@@ -198,7 +198,7 @@ impl CertificateIdentity {
                         pem.contents(),
                     )?));
                 }
-                tag => log::debug!("(unhandled PEM tag {}; ignoring)", tag),
+                _ => log::debug!("Ignoring an unsupported PEM item"),
             }
         }
 
@@ -305,9 +305,7 @@ fn certificate_request_error(error: Error) -> Error {
     match error {
         Error::DeveloperApi {
             result_code: 7460, ..
-        } => Error::Certificate(
-            "Apple development certificate quota reached. Ask the team owner to free a certificate slot in the Apple developer portal, then retry.".into(),
-        ),
+        } => Error::DevelopmentCertificateQuota,
         error => error,
     }
 }
@@ -323,6 +321,7 @@ mod tests {
             http_code: None,
         });
 
-        assert!(matches!(error, Error::Certificate(ref message) if message.contains("team owner")));
+        assert!(matches!(error, Error::DevelopmentCertificateQuota));
+        assert!(error.to_string().contains("team owner"));
     }
 }
