@@ -1016,7 +1016,10 @@ mod tests {
         let denied = std::io::Error::new(ErrorKind::PermissionDenied, marker);
         let other = std::io::Error::other(marker);
 
-        assert_eq!(local_copy_cleanup_reason(denied.kind()), "permission denied");
+        assert_eq!(
+            local_copy_cleanup_reason(denied.kind()),
+            "permission denied"
+        );
         assert_eq!(local_copy_cleanup_reason(other.kind()), "I/O error");
     }
 }
