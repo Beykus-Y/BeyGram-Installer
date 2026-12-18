@@ -87,16 +87,27 @@ impl Device {
         Ok(get_dict_string!(values, "DeviceName"))
     }
 
+    /// Service clients may open a second connection after starting Lockdown.
+    /// On Windows, validate both ends of each such open against the same target.
+    #[cfg(windows)]
+    fn service_provider(
+        &self,
+        label: &'static str,
+    ) -> Result<crate::windows_route::BoundProvider, Error> {
+        crate::windows_route::BoundProvider::new(self, label, || true)
+    }
+
+    #[cfg(not(windows))]
+    fn service_provider(&self, label: &'static str) -> Result<UsbmuxdProvider, Error> {
+        Ok(self
+            .usbmuxd_device
+            .as_ref()
+            .ok_or_else(|| Error::Other("Device is not connected".into()))?
+            .to_provider(operation_mux_addr(), label))
+    }
+
     pub async fn installed_apps(&self) -> Result<Vec<SignerAppReal>, Error> {
-        #[cfg(windows)]
-        self.verify_current_route().await?;
-
-        let device = match &self.usbmuxd_device {
-            Some(dev) => dev,
-            None => return Err(Error::Other("Device is not connected via USB".to_string())),
-        };
-
-        let provider = device.to_provider(operation_mux_addr(), INSTALLATION_LABEL);
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -123,15 +134,7 @@ impl Device {
     }
 
     pub async fn is_app_installed(&self, bundle_id: &str) -> Result<bool, Error> {
-        #[cfg(windows)]
-        self.verify_current_route().await?;
-
-        let device = match &self.usbmuxd_device {
-            Some(dev) => dev,
-            None => return Err(Error::Other("Device is not connected via USB".to_string())),
-        };
-
-        let provider = device.to_provider(operation_mux_addr(), INSTALLATION_LABEL);
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -140,18 +143,7 @@ impl Device {
     }
 
     pub async fn install_profile(&self, profile: &MobileProvision) -> Result<(), Error> {
-        #[cfg(windows)]
-        self.verify_current_route().await?;
-
-        if self.usbmuxd_device.is_none() {
-            return Err(Error::Other("Device is not connected via USB".to_string()));
-        }
-
-        let provider = self
-            .usbmuxd_device
-            .clone()
-            .unwrap()
-            .to_provider(operation_mux_addr(), INSTALLATION_LABEL);
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut mc = MisagentClient::connect(&provider).await?;
         mc.install(profile.data.clone()).await?;
@@ -393,25 +385,21 @@ impl Device {
     pub async fn install_app_when<F, Fut>(
         &self,
         app_path: &PathBuf,
-        permitted: impl Fn() -> bool,
+        permitted: impl Fn() -> bool + Send + Sync + 'static,
         progress_callback: F,
     ) -> Result<(), Error>
     where
         F: FnMut(i32) -> Fut + Send + Clone + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
-        #[cfg(windows)]
-        self.verify_current_route().await?;
-
-        if self.usbmuxd_device.is_none() {
-            return Err(Error::Other("Device is not connected via USB".to_string()));
+        if !permitted() {
+            return Err(Error::Other("Selection changed".into()));
         }
-
-        let provider = self
-            .usbmuxd_device
-            .clone()
-            .unwrap()
-            .to_provider(operation_mux_addr(), INSTALLATION_LABEL);
+        #[cfg(windows)]
+        let provider =
+            crate::windows_route::BoundProvider::new(self, INSTALLATION_LABEL, permitted)?;
+        #[cfg(not(windows))]
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let callback = move |(progress, _): (u64, ())| {
             let mut cb = progress_callback.clone();
@@ -422,9 +410,6 @@ impl Device {
 
         let state = ();
 
-        if !permitted() {
-            return Err(Error::Other("Selection changed".into()));
-        }
         installation::install_package_with_callback(&provider, app_path, None, callback, state)
             .await?;
 

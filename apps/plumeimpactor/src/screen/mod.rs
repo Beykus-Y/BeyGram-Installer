@@ -45,6 +45,7 @@ pub fn set_refresh_daemon_devices(devices: crate::refresh::ConnectedDevices) {
 pub struct DeviceChoice {
     udid: String,
     handle: u32,
+    route: Option<idevice::usbmuxd::Connection>,
     label: String,
 }
 
@@ -53,8 +54,20 @@ impl From<&Device> for DeviceChoice {
         Self {
             udid: device.udid.clone(),
             handle: device.device_id,
+            route: device
+                .usbmuxd_device
+                .as_ref()
+                .map(|d| d.connection_type.clone()),
             label: device.to_string(),
         }
+    }
+}
+
+impl DeviceChoice {
+    pub(crate) fn matches(&self, device: &Device) -> bool {
+        self.handle == device.device_id
+            && self.udid == device.udid
+            && self.route.as_ref() == device.usbmuxd_device.as_ref().map(|d| &d.connection_type)
     }
 }
 
@@ -227,11 +240,7 @@ impl Impactor {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ComboBoxSelected(value) => {
-                let Some(device) = self
-                    .devices
-                    .iter()
-                    .find(|d| d.device_id == value.handle && d.udid == value.udid)
-                else {
+                let Some(device) = self.devices.iter().find(|d| value.matches(d)) else {
                     return Task::none();
                 };
                 #[cfg(windows)]

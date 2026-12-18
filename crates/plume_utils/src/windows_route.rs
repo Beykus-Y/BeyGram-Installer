@@ -3,7 +3,8 @@ use crate::{Device, Error};
 use idevice::provider::IdeviceProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::{Idevice, ReadWrite, lockdown::LockdownClient};
-use std::time::Duration;
+use idevice::{IdeviceError, pairing_file::PairingFile, provider::UsbmuxdProvider};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const MAX_RECORDS: usize = 64;
@@ -130,10 +131,131 @@ pub(crate) async fn verified_lockdown(
         .map_err(|_| changed())?
 }
 
+/// Scope the existing trusted-device services to the local route the user selected.
+/// No private pairing material is inspected or written here; the OS provider stays
+/// responsible for the app's normal trust flow.
+#[derive(Clone)]
+pub(crate) struct BoundProvider {
+    device: Device,
+    local: UsbmuxdProvider,
+    allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for BoundProvider {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("BoundProvider(local Windows mux)")
+    }
+}
+
+async fn while_current<T>(
+    allowed: impl Fn() -> bool,
+    operation: impl Future<Output = Result<T, IdeviceError>>,
+) -> Result<T, IdeviceError> {
+    if !allowed() {
+        return Err(IdeviceError::DeviceNotFound);
+    }
+    let result = operation.await?;
+    if !allowed() {
+        return Err(IdeviceError::DeviceNotFound);
+    }
+    Ok(result)
+}
+
+impl BoundProvider {
+    pub(crate) fn new(
+        device: &Device,
+        label: &'static str,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if !allowed() {
+            return Err(changed());
+        }
+        let route = device.usbmuxd_device.as_ref().ok_or_else(changed)?;
+        Ok(Self {
+            device: device.clone(),
+            local: route.to_provider(UsbmuxdAddr::default(), label),
+            allowed: Arc::new(allowed),
+        })
+    }
+
+    async fn checked(&self) -> Result<LockdownClient, IdeviceError> {
+        while_current(|| (self.allowed)(), async {
+            verified_lockdown(&self.device, self.local.label(), false)
+                .await
+                .map_err(|_| IdeviceError::DeviceNotFound)
+        })
+        .await
+    }
+}
+
+impl IdeviceProvider for BoundProvider {
+    fn label(&self) -> &str {
+        self.local.label()
+    }
+
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let checked = this.checked().await?;
+            if port == LockdownClient::LOCKDOWND_PORT {
+                return Ok(checked.idevice);
+            }
+            drop(checked);
+            let service = while_current(|| (this.allowed)(), this.local.connect(port)).await?;
+            // No business request has been written to this connection: discard it
+            // if the OS reused the handle during the open.
+            this.checked().await?;
+            Ok(service)
+        })
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.checked().await?;
+            let record = while_current(|| (this.allowed)(), this.local.get_pairing_file()).await?;
+            this.checked().await?;
+            Ok(record)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn opening_service_discards_result_if_selection_changed_and_never_opens_when_stale() {
+        use std::cell::Cell;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let current = Cell::new(true);
+            let calls = Cell::new(0);
+            let open = || async {
+                calls.set(calls.get() + 1);
+                current.set(false);
+                Ok::<_, IdeviceError>("fixture service")
+            };
+            assert!(while_current(|| current.get(), open()).await.is_err());
+            assert!(while_current(|| current.get(), open()).await.is_err());
+            assert_eq!(calls.get(), 1);
+            current.set(true);
+            assert_eq!(
+                while_current(|| current.get(), async { Ok(7) })
+                    .await
+                    .unwrap(),
+                7
+            );
+        });
+    }
 
     #[test]
     fn bounded_normal_property_roundtrip_is_read_only() {

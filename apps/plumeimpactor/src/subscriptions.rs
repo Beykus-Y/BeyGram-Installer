@@ -443,10 +443,12 @@ pub(crate) async fn run_installation(
                     send("Sending to device...".to_string(), 70);
 
                     let tx_clone = tx.clone();
-                    let allowed = || {
+                    #[cfg(windows)]
+                    let authority = lease.clone();
+                    let allowed = move || {
                         #[cfg(windows)]
                         {
-                            lease.valid()
+                            authority.valid()
                         }
                         #[cfg(not(windows))]
                         {

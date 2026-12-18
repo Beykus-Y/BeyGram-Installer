@@ -396,6 +396,9 @@ mod tests {
         let second = crate::screen::DeviceChoice::from(&b);
         assert_eq!(first.to_string(), second.to_string());
         assert_ne!(first, second);
+        assert!(first.matches(&a));
+        assert!(!first.matches(&b));
+        assert!(!first.matches(&device("a", 3, wifi(9))));
         recovery.remember(&b);
         let (selected, _) = recovery.apply(true, &all, None);
         assert_eq!(selected.unwrap().udid, "b");
