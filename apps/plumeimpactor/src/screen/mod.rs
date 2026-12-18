@@ -262,6 +262,7 @@ impl Impactor {
             }
             #[cfg(windows)]
             Message::WindowsSnapshot(online, available) => {
+                let old_route = self.recovery.lease();
                 let (selected, routes) =
                     self.recovery
                         .apply(online, &available, self.selected_device.as_ref());
@@ -272,7 +273,9 @@ impl Impactor {
                         *map = routes;
                     }
                 }
-                if let ImpactorScreen::Utilities(screen) = &self.current_screen {
+                if !old_route.valid()
+                    && let ImpactorScreen::Utilities(screen) = &self.current_screen
+                {
                     let enabled = screen.rppairing_enabled;
                     self.current_screen = ImpactorScreen::Utilities(
                         utilties::UtilitiesScreen::new(self.selected_device.clone()),

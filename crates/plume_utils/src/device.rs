@@ -197,7 +197,8 @@ impl Device {
         path: &str,
     ) -> Result<(), Error> {
         #[cfg(windows)]
-        self.verify_current_route().await?;
+        // This legacy operation is never available over a recovered network route.
+        crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
 
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
@@ -258,7 +259,8 @@ impl Device {
         path_to_store: PathBuf,
     ) -> Result<(), Error> {
         #[cfg(windows)]
-        self.verify_current_route().await?;
+        // This legacy operation is never available over a recovered network route.
+        crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
 
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));

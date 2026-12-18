@@ -100,3 +100,5 @@ login_no_code = "Didn't get a code?"
 login_send_sms = "Send via SMS"
 login_verify = "Подтвердить"
 login_verifying = "Проверка..."
+
+wireless_legacy_requires_usb = "В Windows эти инструменты сопряжения доступны только по USB. Для уже доверенного устройства переподключение и установка приложения по Wi-Fi доступны отдельно."

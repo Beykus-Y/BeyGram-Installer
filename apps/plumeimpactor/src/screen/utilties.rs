@@ -112,6 +112,10 @@ impl UtilitiesScreen {
         let stamp = self.scope();
         match message {
             Message::RefreshApps(_) => {
+                #[cfg(windows)]
+                if !self.can_request_trust() {
+                    return Task::none();
+                }
                 self.loading = true;
                 self.status_message = None;
                 self.app_statuses.clear();
@@ -167,6 +171,10 @@ impl UtilitiesScreen {
                 Task::none()
             }
             Message::InstallPairingFile(app) => {
+                #[cfg(windows)]
+                if !self.can_request_trust() {
+                    return Task::none();
+                }
                 if let Some(device) = &self.device {
                     let device = device.clone();
                     let bundle_id = app.bundle_id.clone().unwrap_or_default();
@@ -281,6 +289,10 @@ impl UtilitiesScreen {
                 Task::none()
             }
             Message::ToggleRPPairing(enabled) => {
+                #[cfg(windows)]
+                if !self.can_request_trust() {
+                    return Task::none();
+                }
                 self.rppairing_enabled = enabled;
                 Task::perform(async move { Message::RefreshApps(enabled) }, |msg| msg)
             }
@@ -334,11 +346,13 @@ impl UtilitiesScreen {
                         .style(appearance::s_button)
                         .width(iced::Length::Fill),
                     button(text(refresh_button_text).align_x(Center))
-                        .on_press_maybe(if self.loading {
-                            None
-                        } else {
-                            Some(Message::RefreshApps(self.rppairing_enabled))
-                        })
+                        .on_press_maybe(
+                            if self.loading || (cfg!(windows) && !self.can_request_trust()) {
+                                None
+                            } else {
+                                Some(Message::RefreshApps(self.rppairing_enabled))
+                            }
+                        )
                         .style(appearance::s_button)
                         .width(iced::Length::Fill),
                 ]
@@ -346,6 +360,13 @@ impl UtilitiesScreen {
             );
         }
 
+        #[cfg(windows)]
+        if !self.can_request_trust() {
+            if self.device.is_some() {
+                content = content.push(text(t!("wireless_legacy_requires_usb")).size(14));
+            }
+            return container(scrollable(content)).into();
+        }
         let toggle = toggler(self.rppairing_enabled)
             .label(t!("utilities_use_remote_pairing"))
             .on_toggle(Message::ToggleRPPairing);
@@ -435,7 +456,12 @@ mod wireless_tests {
         };
         assert!(screen(Connection::Usb).can_request_trust());
         let wifi = Connection::Network(Ipv4Addr::LOCALHOST.into());
-        assert!(!screen(wifi).can_request_trust());
+        let mut network = screen(wifi);
+        assert!(!network.can_request_trust());
+        let target = network.scope();
+        let _ = network.update_scoped(&target, Message::RefreshApps(true));
+        let _ = network.update_scoped(&target, Message::ToggleRPPairing(true));
+        assert!(!network.loading && !network.rppairing_enabled);
         assert!(!UtilitiesScreen::new(None).can_request_trust());
     }
     #[test]

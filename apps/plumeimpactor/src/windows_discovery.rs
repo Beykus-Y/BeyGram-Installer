@@ -127,9 +127,9 @@ impl Recovery {
         selected: Option<&Device>,
     ) -> (Option<Device>, HashMap<String, Device>) {
         self.online = Some(online);
-        self.retire_authority();
         let mut preferred = HashMap::<String, Device>::new();
         if !online {
+            self.retire_authority();
             return (None, preferred);
         }
         // USB first for the existing per-device daemon map. Removing either
@@ -156,6 +156,16 @@ impl Recovery {
                 .or_else(|| preferred.get(id))
                 .cloned()
         });
+        // Unplugging an unrelated phone must not revoke a long-running package operation.
+        // The wireless probe still restarts on every changed inventory.
+        if selected
+            .zip(current.as_ref())
+            .is_some_and(|(old, new)| same_route(old, new))
+        {
+            self.invalidate();
+        } else {
+            self.retire_authority();
+        }
         (current, preferred)
     }
 
@@ -402,6 +412,19 @@ mod tests {
         recovery.remember(&b);
         let (selected, _) = recovery.apply(true, &all, None);
         assert_eq!(selected.unwrap().udid, "b");
+    }
+
+    #[test]
+    fn unrelated_phone_does_not_cancel_the_selected_route_but_its_replacement_does() {
+        let a = device("a", 3, wifi(3));
+        let b = device("b", 7, Connection::Usb);
+        let mut recovery = Recovery::default();
+        recovery.apply(true, std::slice::from_ref(&a), None);
+        let active = recovery.lease();
+        recovery.apply(true, &[a.clone(), b.clone()], Some(&a));
+        assert!(active.valid());
+        recovery.apply(true, &[device("a", 3, wifi(4)), b], Some(&a));
+        assert!(!active.valid());
     }
 
     #[test]
