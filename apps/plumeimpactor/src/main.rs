@@ -23,7 +23,7 @@ pub const APP_NAME: &str = "Impactor";
 // Keep APP_NAME stable for single-instance and autostart registration.
 const DISPLAY_NAME: &str = "BeyGram Installer";
 
-fn main() -> iced::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     plume_core::init_logging();
 
     rustls::crypto::ring::default_provider()
@@ -35,24 +35,52 @@ fn main() -> iced::Result {
         rust_i18n::set_locale(&locale);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    let _single_instance = match SingleInstance::new(&crate::relaunch::single_instance_key()) {
-        Ok(instance) => {
-            if !instance.is_single() {
-                if let Err(err) = crate::relaunch::notify_running_instance() {
-                    log::warn!("Failed to signal existing instance: {err}");
-                }
-                log::info!("Another instance is already running; exiting.");
-                return Ok(());
-            }
-            Some(instance)
-        }
-        Err(err) => {
-            log::warn!("Failed to acquire single-instance lock: {err}");
-            None
-        }
-    };
+    #[cfg(windows)]
+    {
+        let acquired = SingleInstance::new(&crate::relaunch::single_instance_key());
+        let outcome = startup::with_windows_owner(
+            acquired,
+            SingleInstance::is_single,
+            start_ui_and_daemon,
+            || { notify_existing_instance(); Ok(()) },
+        ).map_err(|_| {
+            let message = "Cannot confirm exclusive Windows startup; the installer and background renewal were not started. Close other instances and retry.";
+            log::error!("{message}");
+            std::io::Error::other(message)
+        })?;
+        outcome.map_err(Into::into)
+    }
 
+    #[cfg(not(windows))]
+    {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _single_instance = match SingleInstance::new(&crate::relaunch::single_instance_key()) {
+            Ok(instance) => {
+                if !instance.is_single() {
+                    notify_existing_instance();
+                    return Ok(());
+                }
+                Some(instance)
+            }
+            Err(err) => {
+                log::warn!("Failed to acquire single-instance lock: {err}");
+                None
+            }
+        };
+
+        start_ui_and_daemon().map_err(Into::into)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn notify_existing_instance() {
+    if let Err(err) = crate::relaunch::notify_running_instance() {
+        log::warn!("Failed to signal existing instance: {err}");
+    }
+    log::info!("Another instance is already running; exiting.");
+}
+
+fn start_ui_and_daemon() -> iced::Result {
     // For tray on linux.
     #[cfg(target_os = "linux")]
     {
