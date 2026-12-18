@@ -216,7 +216,11 @@ fn onboarding(
     {
         use crate::windows_discovery::{Probe, is_network};
         if recovery.online == Some(false) {
-            return onboarding_panel(t!("wireless_service_offline"), t!("wireless_service_help"), None);
+            return onboarding_panel(
+                t!("wireless_service_offline"),
+                t!("wireless_service_help"),
+                None,
+            );
         }
         if selected_target_uses_usb(target) {
             return onboarding_panel(t!("welcome_usb_selected"), t!("wireless_usb_help"), None);
@@ -234,9 +238,11 @@ fn onboarding(
                 }
             };
             let action = can_probe.then(|| {
-                button(text(t!("wireless_check"))).on_press_maybe(
-                    (recovery.probe != Probe::Checking).then_some(Message::CheckWireless)
-                ).into()
+                button(text(t!("wireless_check")))
+                    .on_press_maybe(
+                        (recovery.probe != Probe::Checking).then_some(Message::CheckWireless),
+                    )
+                    .into()
             });
             return onboarding_panel(t!("wireless_detected"), details, action);
         }
@@ -258,16 +264,18 @@ fn onboarding_panel(
     instructions: std::borrow::Cow<'static, str>,
     action: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
-    let mut content = column![text(heading).size(14), text(instructions)].spacing(5).width(Fill);
+    let mut content = column![text(heading).size(14), text(instructions)]
+        .spacing(5)
+        .width(Fill);
     if let Some(action) = action {
         content = content.push(action);
     }
     container(content)
-    .width(Fill)
-    .max_width(410)
-    .padding(12)
-    .style(container::rounded_box)
-    .into()
+        .width(Fill)
+        .max_width(410)
+        .padding(12)
+        .style(container::rounded_box)
+        .into()
 }
 
 #[cfg(test)]

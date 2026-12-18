@@ -13,22 +13,28 @@ use plume_utils::{Bundle, Device, PlistInfoTrait};
 #[cfg(windows)]
 pub(crate) fn device_listener() -> Subscription<Message> {
     Subscription::run(|| {
-        iced::stream::channel(16, |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
-            use iced::futures::{SinkExt, StreamExt};
-            let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(crate::windows_discovery::run(tx));
-                } else {
-                    let _ = tx.unbounded_send(Message::WindowsSnapshot(false, Vec::new()));
+        iced::stream::channel(
+            16,
+            |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
+                use iced::futures::{SinkExt, StreamExt};
+                let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+                std::thread::spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(crate::windows_discovery::run(tx));
+                    } else {
+                        let _ = tx.unbounded_send(Message::WindowsSnapshot(false, Vec::new()));
+                    }
+                });
+                while let Some(message) = rx.next().await {
+                    if out.send(message).await.is_err() {
+                        break;
+                    }
                 }
-            });
-            while let Some(message) = rx.next().await {
-                if out.send(message).await.is_err() {
-                    break;
-                }
-            }
-        })
+            },
+        )
     })
 }
 

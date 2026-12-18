@@ -214,9 +214,11 @@ impl Impactor {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ComboBoxSelected(value) => {
-                let Some(device) = self.devices.iter().find(|d| {
-                    d.device_id == value.handle && d.udid == value.udid
-                }) else {
+                let Some(device) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == value.handle && d.udid == value.udid)
+                else {
                     return Task::none();
                 };
                 #[cfg(windows)]
@@ -241,7 +243,8 @@ impl Impactor {
             #[cfg(windows)]
             Message::WindowsSnapshot(online, available) => {
                 let (selected, routes) =
-                    self.recovery.apply(online, &available, self.selected_device.as_ref());
+                    self.recovery
+                        .apply(online, &available, self.selected_device.as_ref());
                 self.devices = available;
                 self.selected_device = selected;
                 if let Some(shared) = REFRESH_DAEMON_DEVICES.get() {
@@ -254,7 +257,9 @@ impl Impactor {
                     self.current_screen = ImpactorScreen::Utilities(
                         utilties::UtilitiesScreen::new(self.selected_device.clone()),
                     );
-                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(enabled)));
+                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(
+                        enabled,
+                    )));
                 }
                 Task::none()
             }
@@ -263,8 +268,12 @@ impl Impactor {
                 if !matches!(&self.current_screen, ImpactorScreen::Main(_)) {
                     return Task::none();
                 }
-                let Some(device) = self.selected_device.as_ref() else { return Task::none() };
-                let Some(epoch) = self.recovery.begin(device, &self.devices) else { return Task::none() };
+                let Some(device) = self.selected_device.as_ref() else {
+                    return Task::none();
+                };
+                let Some(epoch) = self.recovery.begin(device, &self.devices) else {
+                    return Task::none();
+                };
                 Task::perform(crate::windows_discovery::probe(device.clone()), move |ok| {
                     Message::WirelessProbeFinished(epoch, ok)
                 })
