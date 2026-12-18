@@ -288,13 +288,19 @@ mod tests {
         for path in [truncated, missing_metadata] {
             let task = screen.update(Message::FileSelected(Some(path)));
             assert!(into_stream(task).is_none());
-            assert_eq!(screen.import_failure, Some(ImportFailure::UnreadablePackage));
+            assert_eq!(
+                screen.import_failure,
+                Some(ImportFailure::UnreadablePackage)
+            );
         }
 
         let corrected = temp.path().join("metadata-only.ipa");
         let mut zip = ZipWriter::new(fs::File::create(&corrected).unwrap());
-        zip.start_file("Payload/Fixture.app/Info.plist", SimpleFileOptions::default())
-            .unwrap();
+        zip.start_file(
+            "Payload/Fixture.app/Info.plist",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
         let metadata = plist::Dictionary::from_iter([("CFBundleIdentifier", "test.fixture")]);
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, &metadata).unwrap();
@@ -308,7 +314,11 @@ mod tests {
             panic!("retry must navigate to review, not install");
         };
         let bundle_identifier = package.get_bundle_identifier();
+        let stage = package.package_file().parent().unwrap().to_path_buf();
+        let stage_existed = stage.is_dir();
         package.remove_package_stage();
+        assert!(stage_existed);
+        assert!(!stage.try_exists().unwrap());
         assert_eq!(bundle_identifier.as_deref(), Some("test.fixture"));
         assert_eq!(screen.import_failure, None);
         assert!(block_on(stream.next()).is_none());
