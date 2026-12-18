@@ -46,7 +46,25 @@ pub struct Device {
     pub is_mac: bool,
 }
 
+fn operation_mux_addr() -> UsbmuxdAddr {
+    #[cfg(windows)]
+    {
+        UsbmuxdAddr::default()
+    }
+    #[cfg(not(windows))]
+    {
+        UsbmuxdAddr::from_env_var().unwrap_or_default()
+    }
+}
+
 impl Device {
+    #[cfg(windows)]
+    pub async fn verify_current_route(&self) -> Result<(), Error> {
+        crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, false)
+            .await
+            .map(drop)
+    }
+
     pub async fn new(usbmuxd_device: UsbmuxdDevice) -> Self {
         let name = Self::get_name_from_usbmuxd_device(&usbmuxd_device)
             .await
@@ -69,16 +87,27 @@ impl Device {
         Ok(get_dict_string!(values, "DeviceName"))
     }
 
-    pub async fn installed_apps(&self) -> Result<Vec<SignerAppReal>, Error> {
-        let device = match &self.usbmuxd_device {
-            Some(dev) => dev,
-            None => return Err(Error::Other("Device is not connected via USB".to_string())),
-        };
+    /// Service clients may open a second connection after starting Lockdown.
+    /// On Windows, validate both ends of each such open against the same target.
+    #[cfg(windows)]
+    fn service_provider(
+        &self,
+        label: &'static str,
+    ) -> Result<crate::windows_route::BoundProvider, Error> {
+        crate::windows_route::BoundProvider::new(self, label, || true)
+    }
 
-        let provider = device.to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+    #[cfg(not(windows))]
+    fn service_provider(&self, label: &'static str) -> Result<UsbmuxdProvider, Error> {
+        Ok(self
+            .usbmuxd_device
+            .as_ref()
+            .ok_or_else(|| Error::Other("Device is not connected".into()))?
+            .to_provider(operation_mux_addr(), label))
+    }
+
+    pub async fn installed_apps(&self) -> Result<Vec<SignerAppReal>, Error> {
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -105,15 +134,7 @@ impl Device {
     }
 
     pub async fn is_app_installed(&self, bundle_id: &str) -> Result<bool, Error> {
-        let device = match &self.usbmuxd_device {
-            Some(dev) => dev,
-            None => return Err(Error::Other("Device is not connected via USB".to_string())),
-        };
-
-        let provider = device.to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -122,14 +143,7 @@ impl Device {
     }
 
     pub async fn install_profile(&self, profile: &MobileProvision) -> Result<(), Error> {
-        if self.usbmuxd_device.is_none() {
-            return Err(Error::Other("Device is not connected via USB".to_string()));
-        }
-
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let mut mc = MisagentClient::connect(&provider).await?;
         mc.install(profile.data.clone()).await?;
@@ -138,25 +152,61 @@ impl Device {
     }
 
     pub async fn pair(&self) -> Result<(), Error> {
+        self.pair_when(|| true).await
+    }
+
+    pub async fn pair_when(&self, permitted: impl Fn() -> bool) -> Result<(), Error> {
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
+        #[cfg(not(windows))]
         let mut usbmuxd = UsbmuxdConnection::default().await?;
 
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        #[cfg(not(windows))]
+        let provider = self
+            .usbmuxd_device
+            .clone()
+            .unwrap()
+            .to_provider(operation_mux_addr(), INSTALLATION_LABEL);
 
+        #[cfg(not(windows))]
         let mut lc = LockdownClient::connect(&provider).await?;
+        #[cfg(windows)]
+        let mut lc =
+            crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
         let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        #[cfg(not(windows))]
         let buid = usbmuxd.get_buid().await?;
+        #[cfg(windows)]
+        let buid = crate::windows_route::control_timeout(async {
+            crate::windows_route::local_control_mux()
+                .await?
+                .get_buid()
+                .await
+        })
+        .await?;
+        if !permitted() {
+            return Err(Error::Other("Selection changed".into()));
+        }
         let mut pairing_file = lc.pair(id, buid, None).await?;
         pairing_file.udid = Some(self.udid.clone());
         let pairing_file = pairing_file.serialize()?;
 
+        if !permitted() {
+            return Err(Error::Other("Selection changed".into()));
+        }
+        #[cfg(not(windows))]
         usbmuxd.save_pair_record(&self.udid, pairing_file).await?;
+        #[cfg(windows)]
+        crate::windows_route::control_timeout(async {
+            let mut mux = crate::windows_route::local_control_mux().await?;
+            if !permitted() {
+                return Err(idevice::IdeviceError::DeviceNotFound);
+            }
+            mux.save_pair_record(&self.udid, pairing_file).await
+        })
+        .await?;
 
         Ok(())
     }
@@ -166,6 +216,10 @@ impl Device {
         identifier: &String,
         path: &str,
     ) -> Result<(), Error> {
+        #[cfg(windows)]
+        // This legacy operation is never available over a recovered network route.
+        crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
+
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
@@ -224,6 +278,10 @@ impl Device {
         path: &str,
         path_to_store: PathBuf,
     ) -> Result<(), Error> {
+        #[cfg(windows)]
+        // This legacy operation is never available over a recovered network route.
+        crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
+
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
@@ -342,14 +400,28 @@ impl Device {
         F: FnMut(i32) -> Fut + Send + Clone + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
-        if self.usbmuxd_device.is_none() {
-            return Err(Error::Other("Device is not connected via USB".to_string()));
-        }
+        self.install_app_when(app_path, || true, progress_callback)
+            .await
+    }
 
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+    pub async fn install_app_when<F, Fut>(
+        &self,
+        app_path: &PathBuf,
+        permitted: impl Fn() -> bool + Send + Sync + 'static,
+        progress_callback: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(i32) -> Fut + Send + Clone + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        if !permitted() {
+            return Err(Error::Other("Selection changed".into()));
+        }
+        #[cfg(windows)]
+        let provider =
+            crate::windows_route::BoundProvider::new(self, INSTALLATION_LABEL, permitted)?;
+        #[cfg(not(windows))]
+        let provider = self.service_provider(INSTALLATION_LABEL)?;
 
         let callback = move |(progress, _): (u64, ())| {
             let mut cb = progress_callback.clone();

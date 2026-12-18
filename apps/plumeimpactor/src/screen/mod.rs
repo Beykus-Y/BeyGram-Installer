@@ -39,6 +39,44 @@ pub fn set_refresh_daemon_devices(devices: crate::refresh::ConnectedDevices) {
     let _ = REFRESH_DAEMON_DEVICES.set(devices);
 }
 
+// Labels need not be unique. Keep the identity/handle in the picker value
+// instead of selecting the first identically named phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceChoice {
+    udid: String,
+    handle: u32,
+    route: Option<idevice::usbmuxd::Connection>,
+    label: String,
+}
+
+impl From<&Device> for DeviceChoice {
+    fn from(device: &Device) -> Self {
+        Self {
+            udid: device.udid.clone(),
+            handle: device.device_id,
+            route: device
+                .usbmuxd_device
+                .as_ref()
+                .map(|d| d.connection_type.clone()),
+            label: device.to_string(),
+        }
+    }
+}
+
+impl DeviceChoice {
+    pub(crate) fn matches(&self, device: &Device) -> bool {
+        self.handle == device.device_id
+            && self.udid == device.udid
+            && self.route.as_ref() == device.usbmuxd_device.as_ref().map(|d| &d.connection_type)
+    }
+}
+
+impl std::fmt::Display for DeviceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum Message {
@@ -51,7 +89,11 @@ pub enum Message {
     },
 
     // Device management
-    ComboBoxSelected(String),
+    ComboBoxSelected(DeviceChoice),
+    #[cfg(windows)]
+    WindowsSnapshot(bool, Vec<Device>),
+    #[cfg(windows)]
+    WirelessProbeFinished(u64, bool),
     DeviceConnected(Device),
     DeviceDisconnected(u32),
 
@@ -85,7 +127,9 @@ pub enum Message {
 
     // Screen-specific messages
     MainScreen(general::Message),
-    UtilitiesScreen(utilties::Message),
+    UtilitiesScreen(utilties::Scope, utilties::Message),
+    #[cfg(windows)]
+    RequestInstallOnRoute(crate::windows_discovery::RouteLease),
     SettingsScreen(settings::Message),
     InstallerScreen(package::Message),
     ProgressScreen(progress::Message),
@@ -100,6 +144,8 @@ pub struct Impactor {
     installer_screen: Option<package::PackageScreen>,
     devices: Vec<Device>,
     selected_device: Option<Device>,
+    #[cfg(windows)]
+    recovery: crate::windows_discovery::Recovery,
     tray: Option<ImpactorTray>,
     main_window: Option<window::Id>,
     account_store: Option<AccountStore>,
@@ -156,6 +202,8 @@ impl Impactor {
                 installer_screen: None,
                 devices: Vec::new(),
                 selected_device: None,
+                #[cfg(windows)]
+                recovery: Default::default(),
                 tray: Some(tray),
                 main_window,
                 account_store: store,
@@ -178,14 +226,26 @@ impl Impactor {
         }
     }
 
+    fn refresh_utilities(&self, enabled: bool) -> Task<Message> {
+        if let ImpactorScreen::Utilities(screen) = &self.current_screen {
+            Task::done(Message::UtilitiesScreen(
+                screen.scope(),
+                utilties::Message::RefreshApps(enabled),
+            ))
+        } else {
+            Task::none()
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ComboBoxSelected(value) => {
-                self.selected_device = self
-                    .devices
-                    .iter()
-                    .find(|d| d.to_string() == value)
-                    .cloned();
+                let Some(device) = self.devices.iter().find(|d| value.matches(d)) else {
+                    return Task::none();
+                };
+                #[cfg(windows)]
+                self.recovery.remember(device);
+                self.selected_device = Some(device.clone());
 
                 if let ImpactorScreen::Utilities(_) = self.current_screen {
                     let rppairing_enabled = match &self.current_screen {
@@ -195,11 +255,53 @@ impl Impactor {
                     self.current_screen = ImpactorScreen::Utilities(
                         utilties::UtilitiesScreen::new(self.selected_device.clone()),
                     );
-                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(
-                        rppairing_enabled,
-                    )));
+                    return self.refresh_utilities(rppairing_enabled);
                 }
 
+                Task::none()
+            }
+            #[cfg(windows)]
+            Message::WindowsSnapshot(online, available) => {
+                let old_route = self.recovery.lease();
+                let (selected, routes) =
+                    self.recovery
+                        .apply(online, &available, self.selected_device.as_ref());
+                self.devices = available;
+                self.selected_device = selected;
+                if let Some(shared) = REFRESH_DAEMON_DEVICES.get() {
+                    if let Ok(mut map) = shared.lock() {
+                        *map = routes;
+                    }
+                }
+                if !old_route.valid()
+                    && let ImpactorScreen::Utilities(screen) = &self.current_screen
+                {
+                    let enabled = screen.rppairing_enabled;
+                    self.current_screen = ImpactorScreen::Utilities(
+                        utilties::UtilitiesScreen::new(self.selected_device.clone()),
+                    );
+                    return self.refresh_utilities(enabled);
+                }
+                Task::none()
+            }
+            #[cfg(windows)]
+            Message::MainScreen(general::Message::CheckWireless) => {
+                if !matches!(&self.current_screen, ImpactorScreen::Main(_)) {
+                    return Task::none();
+                }
+                let Some(device) = self.selected_device.as_ref() else {
+                    return Task::none();
+                };
+                let Some(epoch) = self.recovery.begin(device, &self.devices) else {
+                    return Task::none();
+                };
+                Task::perform(crate::windows_discovery::probe(device.clone()), move |ok| {
+                    Message::WirelessProbeFinished(epoch, ok)
+                })
+            }
+            #[cfg(windows)]
+            Message::WirelessProbeFinished(epoch, ok) => {
+                self.recovery.finish(epoch, ok);
                 Task::none()
             }
             Message::DeviceConnected(device) => {
@@ -225,9 +327,7 @@ impl Impactor {
                     self.current_screen = ImpactorScreen::Utilities(
                         utilties::UtilitiesScreen::new(self.selected_device.clone()),
                     );
-                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(
-                        rppairing_enabled,
-                    )));
+                    return self.refresh_utilities(rppairing_enabled);
                 }
 
                 Task::none()
@@ -259,15 +359,16 @@ impl Impactor {
                     self.current_screen = ImpactorScreen::Utilities(
                         utilties::UtilitiesScreen::new(self.selected_device.clone()),
                     );
-                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(
-                        rppairing_enabled,
-                    )));
+                    return self.refresh_utilities(rppairing_enabled);
                 }
 
                 Task::none()
             }
             Message::NavigateToScreen(screen_type) => {
                 if screen_type == ImpactorScreenType::Settings {
+                    if let ImpactorScreen::Utilities(screen) = &mut self.current_screen {
+                        screen.retire();
+                    }
                     if !matches!(self.current_screen, ImpactorScreen::Progress(_)) {
                         self.previous_screen = Some(Box::new(std::mem::replace(
                             &mut self.current_screen,
@@ -283,9 +384,7 @@ impl Impactor {
                         ImpactorScreen::Utilities(screen) => screen.rppairing_enabled,
                         _ => false,
                     };
-                    return Task::done(Message::UtilitiesScreen(utilties::Message::RefreshApps(
-                        rppairing_enabled,
-                    )));
+                    return self.refresh_utilities(rppairing_enabled);
                 }
 
                 Task::none()
@@ -330,6 +429,13 @@ impl Impactor {
                 }
                 ImpactorScreen::Settings(_) => {
                     if let Some(prev_screen) = self.previous_screen.take() {
+                        if let ImpactorScreen::Utilities(old) = &*prev_screen {
+                            let enabled = old.rppairing_enabled;
+                            self.current_screen = ImpactorScreen::Utilities(
+                                utilties::UtilitiesScreen::new(self.selected_device.clone()),
+                            );
+                            return self.refresh_utilities(enabled);
+                        }
                         self.current_screen = *prev_screen;
                     } else {
                         self.navigate_to_screen(ImpactorScreenType::Main);
@@ -463,9 +569,7 @@ impl Impactor {
                         self.current_screen = ImpactorScreen::Utilities(
                             utilties::UtilitiesScreen::new(self.selected_device.clone()),
                         );
-                        return Task::done(Message::UtilitiesScreen(
-                            utilties::Message::RefreshApps(rppairing_enabled),
-                        ));
+                        return self.refresh_utilities(rppairing_enabled);
                     }
 
                     task
@@ -473,9 +577,11 @@ impl Impactor {
                     Task::none()
                 }
             }
-            Message::UtilitiesScreen(msg) => {
+            Message::UtilitiesScreen(stamp, msg) => {
                 if let ImpactorScreen::Utilities(ref mut screen) = self.current_screen {
-                    screen.update(msg).map(Message::UtilitiesScreen)
+                    screen
+                        .update_scoped(&stamp, msg)
+                        .map(move |next| Message::UtilitiesScreen(stamp.clone(), next))
                 } else {
                     Task::none()
                 }
@@ -613,6 +719,15 @@ impl Impactor {
                     Task::none()
                 }
             }
+            #[cfg(windows)]
+            Message::RequestInstallOnRoute(lease) => {
+                if !lease.valid() {
+                    return Task::none();
+                }
+                self.update(Message::InstallerScreen(
+                    package::Message::RequestInstallation,
+                ))
+            }
             Message::InstallerScreen(msg) => {
                 if let ImpactorScreen::Installer(ref mut screen) = self.current_screen {
                     match msg {
@@ -630,7 +745,9 @@ impl Impactor {
                                     .and_then(|s| s.selected_account())
                                     .is_none()
                                 {
-                                    self.pending_installation = true;
+                                    // Windows never auto-resumes a device operation after login.
+                                    // Require a fresh click on the visible target.
+                                    self.pending_installation = !cfg!(windows);
 
                                     let (login_window, task) = login_window::LoginWindow::new();
                                     let id = login_window.window_id().unwrap();
@@ -859,22 +976,41 @@ impl Impactor {
     fn view_current_screen(&self) -> Element<'_, Message> {
         match &self.current_screen {
             ImpactorScreen::Main(screen) => screen
-                .view(self.selected_device.as_ref())
+                .view(
+                    self.selected_device.as_ref(),
+                    #[cfg(windows)]
+                    &self.recovery,
+                    #[cfg(windows)]
+                    &self.devices,
+                )
                 .map(Message::MainScreen),
-            ImpactorScreen::Utilities(screen) => screen.view().map(Message::UtilitiesScreen),
+            ImpactorScreen::Utilities(screen) => {
+                let stamp = screen.scope();
+                screen
+                    .view()
+                    .map(move |m| Message::UtilitiesScreen(stamp.clone(), m))
+            }
             ImpactorScreen::Settings(screen) => screen
                 .view(&self.account_store, &self.selected_locale)
                 .map(Message::SettingsScreen),
-            ImpactorScreen::Installer(screen) => screen
-                .view(self.selected_device.is_some())
-                .map(Message::InstallerScreen),
+            ImpactorScreen::Installer(screen) => {
+                #[cfg(windows)]
+                let lease = self.recovery.lease();
+                screen.view(self.selected_device.is_some()).map(move |m| {
+                    #[cfg(windows)]
+                    if matches!(m, package::Message::RequestInstallation) {
+                        return Message::RequestInstallOnRoute(lease.clone());
+                    }
+                    Message::InstallerScreen(m)
+                })
+            }
             ImpactorScreen::Progress(screen) => screen.view().map(Message::ProgressScreen),
         }
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
-        let device_names: Vec<String> = self.devices.iter().map(|d| d.to_string()).collect();
-        let selected_device_name = self.selected_device.as_ref().map(|d| d.to_string());
+        let device_names: Vec<_> = self.devices.iter().map(DeviceChoice::from).collect();
+        let selected_device_name = self.selected_device.as_ref().map(DeviceChoice::from);
 
         let right_button = if matches!(self.current_screen, ImpactorScreen::Settings(_)) {
             button(appearance::icon(appearance::CHEVRON_BACK))
@@ -952,6 +1088,8 @@ impl Impactor {
             };
 
             let device = self.selected_device.clone();
+            #[cfg(windows)]
+            let lease = self.recovery.lease();
             let options = installer.options.clone();
             let account = self
                 .account_store
@@ -982,6 +1120,8 @@ impl Impactor {
                     match subscriptions::run_installation(
                         &package,
                         device.as_ref(),
+                        #[cfg(windows)]
+                        &lease,
                         &options,
                         account.as_ref(),
                         store.as_mut(),

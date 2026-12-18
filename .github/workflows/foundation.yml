@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# A pushed correction supersedes only the older check of this same PR.
+concurrency:
+  group: foundation-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   workspace:
     name: Workspace on ${{ matrix.os }}
@@ -33,6 +38,44 @@ jobs:
       - run: cargo +1.100.0 test --locked --workspace
       - if: ${{ !cancelled() }}
         run: cargo +1.100.0 clippy --locked --workspace --all-targets
+
+      - name: Package the tested Windows x64 GUI and CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path qa-win-x64 | Out-Null
+          foreach ($program in 'plumeimpactor', 'plumesign') {
+            $inputPath = "target/debug/$program.exe"
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $inputPath).Path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+              throw "Expected an AMD64 PE: $program"
+            }
+            Copy-Item $inputPath qa-win-x64
+          }
+          & ./qa-win-x64/plumesign.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'CLI smoke check failed' }
+          Get-ChildItem qa-win-x64/*.exe | Sort-Object Name | ForEach-Object {
+            (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
+          } | Set-Content -Encoding ascii qa-win-x64/SHA256SUMS
+          @(
+            "Source tree: $(git rev-parse 'HEAD^{tree}')"
+            "Tested checkout: $(git rev-parse HEAD)"
+            "PR head: $env:PR_HEAD"
+            "Native Windows MSVC x64 QA build (debug, unsigned). No device acceptance."
+          ) | Set-Content -Encoding ascii qa-win-x64/BUILD.txt
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      - name: Upload Windows test build
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: BeyGram-Installer-windows-x64-qa
+          path: qa-win-x64/
+          if-no-files-found: error
+          retention-days: 7
 
   format:
     runs-on: ubuntu-24.04
