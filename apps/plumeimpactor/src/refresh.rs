@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -21,6 +21,10 @@ pub(crate) enum RefreshFailure {
     AccountStore,
     #[error("Could not start the refresh task")]
     TaskRegistry,
+    #[error("Another renewal is already running for this device")]
+    AlreadyRunning,
+    #[error("The connected device does not match the saved renewal target")]
+    WrongDevice,
     #[error("The saved account is missing; select an account in Settings")]
     MissingAccount,
     #[error("Could not start the Apple developer session")]
@@ -85,10 +89,17 @@ pub struct RefreshDaemon {
 
 impl RefreshDaemon {
     pub fn new() -> Self {
+        Self::at_path(get_data_path().join("accounts.json"))
+    }
+
+    fn at_path(store_path: std::path::PathBuf) -> Self {
+        // The tray/manual action and background loop construct different handles.
+        // Ownership belongs to the running application, not to one handle.
+        static OWNERS: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
         Self {
-            store_path: get_data_path().join("accounts.json"),
+            store_path,
             connected_devices: Arc::new(Mutex::new(HashMap::new())),
-            active_tasks: Arc::new(Mutex::new(HashSet::new())),
+            active_tasks: OWNERS.get_or_init(Default::default).clone(),
             check_interval: Duration::from_secs(60 * 3), // Check every 3 minutes
         }
     }
@@ -153,8 +164,12 @@ impl RefreshDaemon {
                     };
 
                     let refresh = self.refresh_app(&store, refresh_device, app, &device);
-                    if let Err(failure) = refresh.await {
-                        log::error!("Background app refresh failed: {failure}");
+                    match refresh.await {
+                        Err(RefreshFailure::AlreadyRunning) => {
+                            log::debug!("Another owner is refreshing the device");
+                        }
+                        Err(failure) => log::error!("Background app refresh failed: {failure}"),
+                        Ok(()) => {}
                     }
                 }
             }
@@ -170,6 +185,20 @@ impl RefreshDaemon {
             .unwrap_or(false)
     }
 
+    fn claim_device(&self, expected: &str, actual: &str) -> Result<RefreshGuard, RefreshFailure> {
+        if actual.trim().is_empty() || actual != expected {
+            return Err(RefreshFailure::WrongDevice);
+        }
+        let mut active = self.active_tasks.lock().map_err(|_| RefreshFailure::TaskRegistry)?;
+        if !active.insert(actual.to_owned()) {
+            return Err(RefreshFailure::AlreadyRunning);
+        }
+        Ok(RefreshGuard {
+            udid: actual.to_owned(),
+            tasks: self.active_tasks.clone(),
+        })
+    }
+
     pub(crate) async fn refresh_app(
         &self,
         store: &AccountStore,
@@ -177,24 +206,8 @@ impl RefreshDaemon {
         app: &plume_store::RefreshApp,
         device: &Device,
     ) -> Result<(), RefreshFailure> {
-        // Try to acquire the lock for this UDID.
-        {
-            let mut tasks = self
-                .active_tasks
-                .lock()
-                .map_err(|_| RefreshFailure::TaskRegistry)?;
-            if tasks.contains(&device.udid) {
-                log::warn!("Skipped duplicate refresh");
-                return Ok(());
-            }
-            tasks.insert(device.udid.clone());
-        }
-
-        // lock is released when this function returns
-        let _guard = RefreshGuard {
-            udid: device.udid.clone(),
-            tasks: self.active_tasks.clone(),
-        };
+        // Acquire before notifications, account lookup, network calls or installation.
+        let _owner = self.claim_device(&refresh_device.udid, &device.udid)?;
 
         log::info!("Starting app refresh");
 
@@ -448,6 +461,55 @@ mod tests {
             );
             assert_eq!(format!("{failure:?}"), "SigningIdentity");
         }
+    }
+
+    #[test]
+    fn separate_manual_and_background_handles_cannot_own_one_phone_together() {
+        use std::sync::Barrier;
+
+        let manual = RefreshDaemon::at_path("fixture-not-opened".into());
+        let background = RefreshDaemon::at_path("fixture-not-opened".into());
+        let start = Barrier::new(2);
+        let acquired = Barrier::new(2);
+        let acquire = |daemon: &RefreshDaemon| {
+            start.wait();
+            let lease = daemon.claim_device("fixture-race", "fixture-race");
+            // Keep the winning lease alive until both contenders attempted entry.
+            acquired.wait();
+            match lease {
+                Ok(_guard) => (1, 0),
+                Err(RefreshFailure::AlreadyRunning) => (0, 1),
+                Err(_) => (0, 0),
+            }
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| acquire(&manual));
+            let two = scope.spawn(|| acquire(&background));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!((a.0 + b.0, a.1 + b.1), (1, 1));
+        assert!(manual.claim_device("fixture-race", "fixture-race").is_ok());
+    }
+
+    #[test]
+    fn releases_after_error_and_does_not_block_independent_phones() {
+        let manual = RefreshDaemon::at_path("fixture-not-opened".into());
+        let agent = RefreshDaemon::at_path("fixture-not-opened".into());
+        let owner = agent.claim_device("fixture-a", "fixture-a").unwrap();
+        assert!(manual.is_busy("fixture-a"));
+        let failing_work = || -> Result<(), RefreshFailure> {
+            let _guard = manual.claim_device("fixture-b", "fixture-b")?;
+            Err(RefreshFailure::MissingAccount)
+        };
+        assert!(matches!(failing_work(), Err(RefreshFailure::MissingAccount)));
+        assert!(!agent.is_busy("fixture-b"));
+        assert!(matches!(
+            manual.claim_device("fixture-a", "fixture-c"),
+            Err(RefreshFailure::WrongDevice)
+        ));
+        assert!(matches!(manual.claim_device("", ""), Err(RefreshFailure::WrongDevice)));
+        drop(owner);
+        assert!(manual.claim_device("fixture-a", "fixture-a").is_ok());
     }
 
     #[test]
