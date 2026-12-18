@@ -160,6 +160,7 @@ impl Device {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
+        #[cfg(not(windows))]
         let mut usbmuxd = UsbmuxdConnection::default().await?;
 
         #[cfg(not(windows))]
@@ -175,7 +176,16 @@ impl Device {
         let mut lc =
             crate::windows_route::verified_lockdown(self, INSTALLATION_LABEL, true).await?;
         let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        #[cfg(not(windows))]
         let buid = usbmuxd.get_buid().await?;
+        #[cfg(windows)]
+        let buid = crate::windows_route::control_timeout(async {
+            crate::windows_route::local_control_mux()
+                .await?
+                .get_buid()
+                .await
+        })
+        .await?;
         if !permitted() {
             return Err(Error::Other("Selection changed".into()));
         }
@@ -186,7 +196,17 @@ impl Device {
         if !permitted() {
             return Err(Error::Other("Selection changed".into()));
         }
+        #[cfg(not(windows))]
         usbmuxd.save_pair_record(&self.udid, pairing_file).await?;
+        #[cfg(windows)]
+        crate::windows_route::control_timeout(async {
+            let mut mux = crate::windows_route::local_control_mux().await?;
+            if !permitted() {
+                return Err(idevice::IdeviceError::DeviceNotFound);
+            }
+            mux.save_pair_record(&self.udid, pairing_file).await
+        })
+        .await?;
 
         Ok(())
     }

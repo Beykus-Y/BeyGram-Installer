@@ -1,16 +1,17 @@
 //! Bound and bind the local Windows transport used by discovery and device actions.
 use crate::{Device, Error};
 use idevice::provider::IdeviceProvider;
-use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
+use idevice::usbmuxd::{Connection, UsbmuxdDevice};
 use idevice::{Idevice, ReadWrite, lockdown::LockdownClient};
-use idevice::{IdeviceError, pairing_file::PairingFile, provider::UsbmuxdProvider};
+use idevice::{IdeviceError, pairing_file::PairingFile};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "windows_inventory.rs"]
 mod inventory;
-use inventory::MAX_RECORDS;
 pub use inventory::list_local_devices;
+pub(crate) use inventory::local_control_mux;
+use inventory::{MAX_RECORDS, local_record_mux};
 const MAX_PROPERTY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
@@ -63,10 +64,28 @@ async fn property_on_stream(
     (!text.trim().is_empty() && text.len() <= max_value).then(|| text.to_owned())
 }
 
+/// Limit each new local mux control transaction. The existing native Trust
+/// confirmation and already-open service tunnel are not timed by this helper.
+pub(crate) async fn control_timeout<T>(
+    action: impl Future<Output = Result<T, IdeviceError>>,
+) -> Result<T, IdeviceError> {
+    tokio::time::timeout(Duration::from_secs(5), action)
+        .await
+        .map_err(|_| IdeviceError::DeviceNotFound)?
+}
+
+async fn connect_device(handle: u32, port: u16, label: &str) -> Result<Idevice, IdeviceError> {
+    control_timeout(async {
+        local_control_mux()
+            .await?
+            .connect_to_device(handle, port, label)
+            .await
+    })
+    .await
+}
+
 async fn socket(route: &UsbmuxdDevice, label: &str) -> Option<Box<dyn ReadWrite>> {
-    let provider = route.to_provider(UsbmuxdAddr::default(), label);
-    provider
-        .connect(LockdownClient::LOCKDOWND_PORT)
+    connect_device(route.device_id, LockdownClient::LOCKDOWND_PORT, label)
         .await
         .ok()?
         .get_socket()
@@ -139,7 +158,7 @@ pub(crate) async fn verified_lockdown(
 #[derive(Clone)]
 pub(crate) struct BoundProvider {
     device: Device,
-    local: UsbmuxdProvider,
+    label: &'static str,
     allowed: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -172,17 +191,17 @@ impl BoundProvider {
         if !allowed() {
             return Err(changed());
         }
-        let route = device.usbmuxd_device.as_ref().ok_or_else(changed)?;
+        device.usbmuxd_device.as_ref().ok_or_else(changed)?;
         Ok(Self {
             device: device.clone(),
-            local: route.to_provider(UsbmuxdAddr::default(), label),
+            label,
             allowed: Arc::new(allowed),
         })
     }
 
     async fn checked(&self) -> Result<LockdownClient, IdeviceError> {
         while_current(|| (self.allowed)(), async {
-            verified_lockdown(&self.device, self.local.label(), false)
+            verified_lockdown(&self.device, self.label, false)
                 .await
                 .map_err(|_| IdeviceError::DeviceNotFound)
         })
@@ -192,7 +211,7 @@ impl BoundProvider {
 
 impl IdeviceProvider for BoundProvider {
     fn label(&self) -> &str {
-        self.local.label()
+        self.label
     }
 
     fn connect(
@@ -206,7 +225,11 @@ impl IdeviceProvider for BoundProvider {
                 return Ok(checked.idevice);
             }
             drop(checked);
-            let service = while_current(|| (this.allowed)(), this.local.connect(port)).await?;
+            let service = while_current(
+                || (this.allowed)(),
+                connect_device(this.device.device_id, port, this.label),
+            )
+            .await?;
             // No business request has been written to this connection: discard it
             // if the OS reused the handle during the open.
             this.checked().await?;
@@ -220,7 +243,19 @@ impl IdeviceProvider for BoundProvider {
         let this = self.clone();
         Box::pin(async move {
             this.checked().await?;
-            let record = while_current(|| (this.allowed)(), this.local.get_pairing_file()).await?;
+            // The upstream library alone handles the existing OS trust-record
+            // operation. This path adds only a local frame and selection gate.
+            let record = while_current(
+                || (this.allowed)(),
+                control_timeout(async {
+                    let mut mux = local_record_mux().await?;
+                    if !(this.allowed)() {
+                        return Err(IdeviceError::DeviceNotFound);
+                    }
+                    mux.get_pair_record(&this.device.udid).await
+                }),
+            )
+            .await?;
             this.checked().await?;
             Ok(record)
         })

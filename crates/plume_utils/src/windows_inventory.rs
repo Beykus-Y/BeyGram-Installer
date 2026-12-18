@@ -1,15 +1,20 @@
-//! The new Windows paths only need the local mux's read-only ListDevices reply.
-//! Bound the XML frame before allocating memory, and never log the payload.
-use idevice::ReadWrite;
+//! Bound Windows local-mux control replies before allocating the body.
+//! The ListDevices decoder and pinned-library adapter never log reply bytes.
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
+use idevice::{IdeviceError, ReadWrite};
 use plist::{Dictionary, Value};
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub(super) const MAX_RECORDS: usize = 64;
 const HEADER_BYTES: u32 = 16;
 const MAX_INVENTORY_BYTES: u32 = 128 * 1024;
+const MAX_CONTROL_BYTES: u32 = 16 * 1024;
+const MAX_RECORD_REPLY_BYTES: u32 = 128 * 1024;
 const REQUEST_TAG: u32 = 1;
 
 fn header(payload_len: u32) -> [u8; HEADER_BYTES as usize] {
@@ -26,7 +31,7 @@ fn header(payload_len: u32) -> [u8; HEADER_BYTES as usize] {
     bytes
 }
 
-fn payload_len(bytes: &[u8; HEADER_BYTES as usize]) -> Option<usize> {
+fn payload_len(bytes: &[u8; HEADER_BYTES as usize], maximum: u32) -> Option<usize> {
     let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
     if word(4) != UsbmuxdConnection::XML_PLIST_VERSION
         || word(8) != UsbmuxdConnection::PLIST_MESSAGE_TYPE
@@ -35,9 +40,120 @@ fn payload_len(bytes: &[u8; HEADER_BYTES as usize]) -> Option<usize> {
         return None;
     }
     let size = word(0).checked_sub(HEADER_BYTES)?;
-    (1..=MAX_INVENTORY_BYTES)
-        .contains(&size)
-        .then_some(size as usize)
+    (1..=maximum).contains(&size).then_some(size as usize)
+}
+
+// idevice owns the request, reply interpretation, and subsequent TLS flow.
+// It trusts the frame's declared size, so validate the one mux control header
+// before exposing it. After Connect the same stream is the native service
+// tunnel; all bytes after the checked reply header pass through unchanged.
+// Open a new gate for each control request that does not create a tunnel.
+struct FirstReply {
+    stream: Box<dyn ReadWrite>,
+    header: [u8; HEADER_BYTES as usize],
+    received: usize,
+    exposed: usize,
+    maximum: u32,
+    rejected: bool,
+}
+
+impl FirstReply {
+    fn new(stream: Box<dyn ReadWrite>, maximum: u32) -> Self {
+        Self {
+            stream,
+            header: [0; HEADER_BYTES as usize],
+            received: 0,
+            exposed: 0,
+            maximum,
+            rejected: false,
+        }
+    }
+
+    fn rejected() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid local Apple service reply",
+        )
+    }
+}
+
+impl std::fmt::Debug for FirstReply {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("FirstReply(local Apple service)")
+    }
+}
+
+impl AsyncRead for FirstReply {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.rejected {
+            return Poll::Ready(Err(Self::rejected()));
+        }
+        if this.exposed == this.header.len() {
+            return Pin::new(&mut *this.stream).poll_read(cx, output);
+        }
+
+        while this.received < this.header.len() {
+            let mut slot = ReadBuf::new(&mut this.header[this.received..]);
+            ready!(Pin::new(&mut *this.stream).poll_read(cx, &mut slot))?;
+            let n = slot.filled().len();
+            if n == 0 {
+                this.rejected = true;
+                return Poll::Ready(Err(Self::rejected()));
+            }
+            this.received += n;
+        }
+        if payload_len(&this.header, this.maximum).is_none() {
+            this.rejected = true;
+            return Poll::Ready(Err(Self::rejected()));
+        }
+        let available = this.header.len() - this.exposed;
+        let end = this.exposed + available.min(output.remaining());
+        output.put_slice(&this.header[this.exposed..end]);
+        this.exposed = end;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for FirstReply {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+async fn local_mux(maximum: u32) -> Result<UsbmuxdConnection, IdeviceError> {
+    let stream = UsbmuxdAddr::default().to_socket().await?;
+    Ok(UsbmuxdConnection::new(
+        Box::new(FirstReply::new(stream, maximum)),
+        REQUEST_TAG,
+    ))
+}
+
+pub(crate) async fn local_control_mux() -> Result<UsbmuxdConnection, IdeviceError> {
+    local_mux(MAX_CONTROL_BYTES).await
+}
+
+pub(super) async fn local_record_mux() -> Result<UsbmuxdConnection, IdeviceError> {
+    local_mux(MAX_RECORD_REPLY_BYTES).await
 }
 
 // Apple mux represents network addresses as a sockaddr. Use it as a route
@@ -104,7 +220,7 @@ async fn list_on_stream(socket: &mut (impl ReadWrite + ?Sized)) -> Option<Vec<Us
 
     let mut response = [0u8; HEADER_BYTES as usize];
     socket.read_exact(&mut response).await.ok()?;
-    let size = payload_len(&response)?;
+    let size = payload_len(&response, MAX_INVENTORY_BYTES)?;
     let mut body = vec![0; size];
     socket.read_exact(&mut body).await.ok()?;
     // Only the expected XML plist format is needed for this operation.
@@ -146,18 +262,15 @@ mod tests {
         reply
     }
 
-    async fn assert_inventory_request(peer: &mut tokio::io::DuplexStream) {
+    async fn read_fixture_request(peer: &mut tokio::io::DuplexStream) -> Dictionary {
         let mut raw = [0u8; HEADER_BYTES as usize];
         peer.read_exact(&mut raw).await.unwrap();
-        let wanted = payload_len(&raw).expect("well-formed local inventory request");
+        let wanted =
+            payload_len(&raw, MAX_INVENTORY_BYTES).expect("well-formed local inventory request");
         assert!(wanted < 4096);
         let mut data = vec![0u8; wanted];
         peer.read_exact(&mut data).await.unwrap();
-        let request: Dictionary = plist::from_reader_xml(data.as_slice()).unwrap();
-        assert_eq!(
-            request.get("MessageType").and_then(Value::as_string),
-            Some("ListDevices")
-        );
+        plist::from_reader_xml(data.as_slice()).unwrap()
     }
 
     async fn exchange(
@@ -166,7 +279,11 @@ mod tests {
     ) -> Option<Vec<UsbmuxdDevice>> {
         let (mut client, mut peer) = tokio::io::duplex(8192);
         let reply = async {
-            assert_inventory_request(&mut peer).await;
+            let request = read_fixture_request(&mut peer).await;
+            assert_eq!(
+                request.get("MessageType").and_then(Value::as_string),
+                Some("ListDevices")
+            );
             peer.write_all(&response_header).await.unwrap();
             peer.write_all(response).await.unwrap();
             // The producer stays open: the consumer must finish as soon as the
@@ -224,15 +341,15 @@ mod tests {
 
     #[test]
     fn header_bounds_and_request_correlation_are_checked_before_reading_the_body() {
-        assert_eq!(payload_len(&header(1)), Some(1));
+        assert_eq!(payload_len(&header(1), MAX_INVENTORY_BYTES), Some(1));
         assert_eq!(
-            payload_len(&header(MAX_INVENTORY_BYTES)),
+            payload_len(&header(MAX_INVENTORY_BYTES), MAX_INVENTORY_BYTES),
             Some(MAX_INVENTORY_BYTES as usize)
         );
-        assert_eq!(payload_len(&header(0)), None);
+        assert_eq!(payload_len(&header(0), MAX_INVENTORY_BYTES), None);
         let mut short = header(1);
         short[..4].copy_from_slice(&(HEADER_BYTES - 1).to_le_bytes());
-        assert_eq!(payload_len(&short), None);
+        assert_eq!(payload_len(&short, MAX_INVENTORY_BYTES), None);
         let mut different_tag = header(32);
         different_tag[12..].copy_from_slice(&(REQUEST_TAG + 1).to_le_bytes());
         let mut other_kind = header(32);
@@ -245,6 +362,69 @@ mod tests {
             for invalid in [header(MAX_INVENTORY_BYTES + 1), different_tag, other_kind] {
                 assert!(exchange(invalid, &[]).await.is_none());
             }
+        });
+    }
+
+    #[test]
+    fn bounded_idevice_connect_leaves_the_confirmed_native_tunnel_unchanged() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (client, mut peer) = tokio::io::duplex(8192);
+            let session = UsbmuxdConnection::new(
+                Box::new(FirstReply::new(Box::new(client), MAX_CONTROL_BYTES)),
+                REQUEST_TAG,
+            );
+            let server = async {
+                let request = read_fixture_request(&mut peer).await;
+                assert_eq!(
+                    request.get("MessageType").and_then(Value::as_string),
+                    Some("Connect")
+                );
+                let mut answer = Dictionary::new();
+                answer.insert("Number".into(), 0.into());
+                let mut body = Vec::new();
+                Value::Dictionary(answer).to_writer_xml(&mut body).unwrap();
+                // Deliver header in two fragments; the frame gate must buffer
+                // it internally, not expose an unchecked partial header.
+                let bytes = header(body.len() as u32);
+                peer.write_all(&bytes[..7]).await.unwrap();
+                tokio::task::yield_now().await;
+                peer.write_all(&bytes[7..]).await.unwrap();
+                peer.write_all(&body).await.unwrap();
+                peer.write_all(b"native").await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(
+                Duration::from_secs(3),
+                futures::future::join(session.connect_to_device(7, 42, "fixture"), server),
+            )
+            .await
+            .expect("bounded control reply and native fixture");
+            let mut socket = result.unwrap().get_socket().unwrap();
+            let mut output = [0; 6];
+            socket.read_exact(&mut output).await.unwrap();
+            assert_eq!(&output, b"native");
+        });
+    }
+
+    #[test]
+    fn local_control_gate_exposes_no_header_when_size_is_outside_its_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (client, mut peer) = tokio::io::duplex(256);
+            let mut stream = FirstReply::new(Box::new(client), MAX_CONTROL_BYTES);
+            peer.write_all(&header(MAX_CONTROL_BYTES + 1))
+                .await
+                .unwrap();
+            let mut dest = [0u8; 1];
+            let failure = stream.read_exact(&mut dest).await.unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(dest, [0]);
         });
     }
 
