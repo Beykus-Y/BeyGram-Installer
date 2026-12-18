@@ -16,6 +16,8 @@ mod screen;
 mod startup;
 mod subscriptions;
 mod tray;
+#[cfg(any(windows, test))]
+mod windows_discovery;
 
 pub const APP_NAME: &str = "Impactor";
 // Keep APP_NAME stable for single-instance and autostart registration.

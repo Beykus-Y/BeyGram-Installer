@@ -23,6 +23,8 @@ pub enum Message {
     NavigateToUtilities,
     OpenGitHub,
     OpenDonate,
+    #[cfg(windows)]
+    CheckWireless,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +86,12 @@ impl GeneralScreen {
         }
     }
 
-    pub fn view(&self, target: Option<&Device>) -> Element<'_, Message> {
+    pub fn view(
+        &self,
+        target: Option<&Device>,
+        #[cfg(windows)] recovery: &crate::windows_discovery::Recovery,
+        #[cfg(windows)] available: &[Device],
+    ) -> Element<'_, Message> {
         static INSTALL_IMAGE_HANDLE: OnceLock<image::Handle> = OnceLock::new();
         let image_handle =
             INSTALL_IMAGE_HANDLE.get_or_init(|| image::Handle::from_bytes(INSTALL_IMAGE));
@@ -106,7 +113,13 @@ impl GeneralScreen {
                 .align_x(Center),
             )
             .max_width(410),
-            usb_onboarding(target)
+            onboarding(
+                target,
+                #[cfg(windows)]
+                recovery,
+                #[cfg(windows)]
+                available,
+            )
         ]
         .spacing(10)
         .align_x(Center);
@@ -194,7 +207,40 @@ fn selected_target_uses_usb(target: Option<&Device>) -> bool {
         .is_some_and(|device| device.connection_type == Connection::Usb)
 }
 
-fn usb_onboarding(target: Option<&Device>) -> Element<'static, Message> {
+fn onboarding(
+    target: Option<&Device>,
+    #[cfg(windows)] recovery: &crate::windows_discovery::Recovery,
+    #[cfg(windows)] available: &[Device],
+) -> Element<'static, Message> {
+    #[cfg(windows)]
+    {
+        use crate::windows_discovery::{Probe, is_network};
+        if recovery.online == Some(false) {
+            return onboarding_panel(t!("wireless_service_offline"), t!("wireless_service_help"), None);
+        }
+        if selected_target_uses_usb(target) {
+            return onboarding_panel(t!("welcome_usb_selected"), t!("wireless_usb_help"), None);
+        }
+        if let Some(device) = target.filter(|d| is_network(d)) {
+            let can_probe = recovery.can_probe(device, available);
+            let details = if !can_probe {
+                t!("wireless_unplug")
+            } else {
+                match recovery.probe {
+                    Probe::Idle => t!("wireless_unverified"),
+                    Probe::Checking => t!("wireless_checking"),
+                    Probe::Answered => t!("wireless_answered"),
+                    Probe::Failed => t!("wireless_failed"),
+                }
+            };
+            let action = can_probe.then(|| {
+                button(text(t!("wireless_check"))).on_press_maybe(
+                    (recovery.probe != Probe::Checking).then_some(Message::CheckWireless)
+                ).into()
+            });
+            return onboarding_panel(t!("wireless_detected"), details, action);
+        }
+    }
     let (heading, instructions) = if selected_target_uses_usb(target) {
         (t!("welcome_usb_selected"), t!("welcome_usb_selected_help"))
     } else {
@@ -204,11 +250,19 @@ fn usb_onboarding(target: Option<&Device>) -> Element<'static, Message> {
         )
     };
 
-    container(
-        column![text(heading).size(14), text(instructions)]
-            .spacing(5)
-            .width(Fill),
-    )
+    onboarding_panel(heading, instructions, None)
+}
+
+fn onboarding_panel(
+    heading: std::borrow::Cow<'static, str>,
+    instructions: std::borrow::Cow<'static, str>,
+    action: Option<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    let mut content = column![text(heading).size(14), text(instructions)].spacing(5).width(Fill);
+    if let Some(action) = action {
+        content = content.push(action);
+    }
+    container(content)
     .width(Fill)
     .max_width(410)
     .padding(12)
