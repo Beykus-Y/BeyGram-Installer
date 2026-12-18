@@ -672,14 +672,11 @@ impl Impactor {
                                         let start = std::time::Instant::now();
                                         let timeout = std::time::Duration::from_secs(60);
 
-                                        log::info!(
-                                            "Attempting to refresh app at {:?} on device {}, waiting...",
-                                            app.path, udid
-                                        );
+                                        log::info!("Waiting for device to refresh app");
 
                                         let device_opt = loop {
                                             if start.elapsed() > timeout {
-                                                log::error!("Timeout waiting for device {}", udid);
+                                                log::error!("Device connection timed out");
                                                 break None;
                                             }
 
@@ -698,20 +695,10 @@ impl Impactor {
                                                 .refresh_app(&store, refresh_device, app, &device)
                                                 .await
                                             {
-                                                log::error!(
-                                                    "Failed to refresh app at {:?} on device {}: {}",
-                                                    app.path,
-                                                    udid,
-                                                    e
-                                                );
+                                                log::error!("Manual app refresh failed: {e}");
                                                 notify_rust::Notification::new()
                                                     .summary("Impactor")
-                                                    .body(&format!(
-                                                        "Failed to refresh {} for {}: {}",
-                                                        app.name.as_deref().unwrap_or("???"),
-                                                        &refresh_device.name,
-                                                        e
-                                                    ))
+                                                    .body(&format!("App refresh failed: {e}"))
                                                     .show()
                                                     .ok();
                                             }

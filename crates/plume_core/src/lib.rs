@@ -22,6 +22,10 @@ pub enum Error {
     CertificatePemMissing,
     #[error("Certificate error: {0}")]
     Certificate(String),
+    #[error(
+        "Apple development certificate quota reached. Ask the team owner to free a certificate slot in the Apple developer portal, then retry."
+    )]
+    DevelopmentCertificateQuota,
     #[error("Developer API error {result_code} (HTTP {http_code:?})")]
     DeveloperApi {
         result_code: i64,

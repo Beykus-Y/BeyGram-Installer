@@ -33,3 +33,21 @@ The P1 extraction finding concerns `Package::get_package_bundle`, which calls `z
 - Standard host pairing remains with usbmuxd. Transferring a pairing record to a specific app is still available through an explicit device action. Automatic signing-key and pairing-record transfers to apps inferred from an IPA were removed. Explicit PKCS#12 exports use a generated password shown in the export UI.
 
 The current lockfile dispositions and per-platform reachability are in [MVP 0.1 RustSec disposition](RUSTSEC_MVP01.md). IPA metadata is bounded at preflight and extraction takes place in a fresh private staging directory after path and file-type validation. IPC and native-device acceptance remain separate verification. A stale GUI or background account snapshot cannot recreate a removed credential after another process saved a newer revision.
+
+## Refresh diagnostics
+
+The GUI's scheduled refresh and the tray's “Refresh Now” failure reporting use
+fixed operation-stage messages. They do not forward underlying errors, Apple
+IDs, app/device names, package paths, device IDs, URLs, tokens, key text or
+pairing data into refresh logs or desktop notifications. Certificate quota
+error 7460 remains distinct and directs the user to the team owner. The shared
+signer no longer logs bundle paths, and certificate parsing logs no PEM label.
+The shared GUI/CLI logger filters the `apple_codesign` dependency target and
+its submodules at every level because its stock INFO and WARN records print
+local signing paths. First-party refresh stage and failure messages still log.
+
+This is a local reporting boundary, not a global logger audit. It adds no log
+file, export or upload, changes no install/refresh decisions, and does not
+redact all logs from dependencies, other user-initiated features or OS services.
+The regression tests use synthetic error data only; no Apple account or device
+is needed. See #7 for the remaining diagnostic and packaging work.

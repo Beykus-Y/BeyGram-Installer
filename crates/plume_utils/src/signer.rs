@@ -327,7 +327,7 @@ impl Signer {
 "#.to_string();
 
         for bundle in &bundles {
-            log::info!("Signing bundle: {}", bundle.bundle_dir().display());
+            log::info!("Signing a bundle");
             Self::sign_single_bundle(
                 self,
                 bundle,
