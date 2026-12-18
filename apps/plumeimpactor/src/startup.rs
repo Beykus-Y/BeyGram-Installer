@@ -55,3 +55,70 @@ fn build_auto_launcher() -> Result<auto_launcher::AutoLaunch, String> {
 fn resolve_app_path() -> Result<PathBuf, std::io::Error> {
     std::env::current_exe()
 }
+
+#[cfg(any(windows, test))]
+pub(crate) fn with_windows_owner<G, E, T>(
+    acquired: Result<G, E>,
+    is_primary: impl FnOnce(&G) -> bool,
+    start: impl FnOnce() -> T,
+    duplicate: impl FnOnce() -> T,
+) -> Result<T, E> {
+    let owner = acquired?;
+    if !is_primary(&owner) {
+        return Ok(duplicate());
+    }
+    let outcome = start();
+    drop(owner); // retain the OS owner for the entire foreground/tray lifetime
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod exclusive_start_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn unavailable_owner_does_not_start_or_wake_another_instance() {
+        let unavailable = Err::<(), _>("fixture: mutex unavailable");
+        let value = with_windows_owner(
+            unavailable,
+            |_| panic!("no guard"),
+            || panic!("started"),
+            || panic!("notified"),
+        );
+        assert_eq!(value, Err::<(), _>("fixture: mutex unavailable"));
+    }
+
+    #[test]
+    fn starts_only_the_owner_and_keeps_its_guard_until_exit() {
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let live = Cell::new(true);
+        assert_eq!(
+            with_windows_owner(
+                Ok::<_, ()>(Guard(&live)),
+                |_| true,
+                || {
+                    assert!(live.get());
+                    7
+                },
+                || panic!("not a duplicate")
+            ),
+            Ok(7)
+        );
+        assert!(!live.get());
+        assert_eq!(
+            with_windows_owner(
+                Ok::<_, ()>(()),
+                |_| false,
+                || panic!("duplicate started"),
+                || 19
+            ),
+            Ok(19)
+        );
+    }
+}
