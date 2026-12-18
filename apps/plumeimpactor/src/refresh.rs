@@ -189,7 +189,10 @@ impl RefreshDaemon {
         if actual.trim().is_empty() || actual != expected {
             return Err(RefreshFailure::WrongDevice);
         }
-        let mut active = self.active_tasks.lock().map_err(|_| RefreshFailure::TaskRegistry)?;
+        let mut active = self
+            .active_tasks
+            .lock()
+            .map_err(|_| RefreshFailure::TaskRegistry)?;
         if !active.insert(actual.to_owned()) {
             return Err(RefreshFailure::AlreadyRunning);
         }
@@ -501,13 +504,19 @@ mod tests {
             let _guard = manual.claim_device("fixture-b", "fixture-b")?;
             Err(RefreshFailure::MissingAccount)
         };
-        assert!(matches!(failing_work(), Err(RefreshFailure::MissingAccount)));
+        assert!(matches!(
+            failing_work(),
+            Err(RefreshFailure::MissingAccount)
+        ));
         assert!(!agent.is_busy("fixture-b"));
         assert!(matches!(
             manual.claim_device("fixture-a", "fixture-c"),
             Err(RefreshFailure::WrongDevice)
         ));
-        assert!(matches!(manual.claim_device("", ""), Err(RefreshFailure::WrongDevice)));
+        assert!(matches!(
+            manual.claim_device("", ""),
+            Err(RefreshFailure::WrongDevice)
+        ));
         drop(owner);
         assert!(manual.claim_device("fixture-a", "fixture-a").is_ok());
     }
