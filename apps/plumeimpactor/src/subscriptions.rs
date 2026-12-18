@@ -282,9 +282,29 @@ pub(crate) fn installation_progress_listener(
     }
 }
 
+#[cfg(windows)]
+async fn check_target(
+    device: Option<&Device>,
+    lease: &crate::windows_discovery::RouteLease,
+) -> Result<(), String> {
+    if let Some(device) = device {
+        let changed =
+            || "Device selection changed. Review the target and confirm again.".to_owned();
+        if !lease.valid() {
+            return Err(changed());
+        }
+        device.verify_current_route().await.map_err(|_| changed())?;
+        if !lease.valid() {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_installation(
     package: &plume_utils::Package,
     device: Option<&Device>,
+    #[cfg(windows)] lease: &crate::windows_discovery::RouteLease,
     options: &plume_utils::SignerOptions,
     account: Option<&plume_store::GsaAccount>,
     mut store: Option<&mut plume_store::AccountStore>,
@@ -299,6 +319,8 @@ pub(crate) async fn run_installation(
         let _ = tx.send((msg, progress));
     };
 
+    #[cfg(windows)]
+    check_target(device, lease).await?;
     send("Preparing package...".to_string(), 10);
 
     match options.mode {
@@ -352,6 +374,8 @@ pub(crate) async fn run_installation(
             send("Ensuring device is registered...".to_string(), 30);
 
             if let Some(dev) = &device {
+                #[cfg(windows)]
+                check_target(device, lease).await?;
                 session
                     .qh_ensure_device(team_id, &dev.name, &dev.udid)
                     .await
@@ -419,14 +443,28 @@ pub(crate) async fn run_installation(
                     send("Sending to device...".to_string(), 70);
 
                     let tx_clone = tx.clone();
-                    dev.install_app(&package_file.bundle_dir(), move |progress: i32| {
-                        let tx = tx_clone.clone();
-                        // Some libraries expect this future to be processed.
-                        // We ensure it sends and resolves immediately.
-                        Box::pin(async move {
-                            let _ = tx.send(("Installing...".to_string(), 70 + (progress / 5)));
-                        })
-                    })
+                    let allowed = || {
+                        #[cfg(windows)]
+                        {
+                            lease.valid()
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            true
+                        }
+                    };
+                    dev.install_app_when(
+                        &package_file.bundle_dir(),
+                        allowed,
+                        move |progress: i32| {
+                            let tx = tx_clone.clone();
+                            // Some libraries expect this future to be processed.
+                            // We ensure it sends and resolves immediately.
+                            Box::pin(async move {
+                                let _ = tx.send(("Installing...".to_string(), 70 + (progress / 5)));
+                            })
+                        },
+                    )
                     .await
                     .map_err(|e| format!("Install error: {}", e))?;
                 } else {

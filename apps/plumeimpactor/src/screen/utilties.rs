@@ -50,7 +50,16 @@ pub enum Message {
 }
 
 #[derive(Debug, Clone)]
+pub struct Scope(std::sync::Weak<()>);
+impl Scope {
+    pub fn live(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+#[derive(Debug)]
 pub struct UtilitiesScreen {
+    owner: std::sync::Arc<()>,
     device: Option<Device>,
     installed_apps: Vec<SignerAppReal>,
     status_message: Option<StatusMessage>,
@@ -63,6 +72,7 @@ pub struct UtilitiesScreen {
 impl UtilitiesScreen {
     pub fn new(device: Option<Device>) -> Self {
         let mut screen = Self {
+            owner: std::sync::Arc::new(()),
             device,
             installed_apps: Vec::new(),
             status_message: None,
@@ -81,7 +91,25 @@ impl UtilitiesScreen {
         screen
     }
 
-    pub fn update(&mut self, message: Message) -> Task<Message> {
+    pub fn scope(&self) -> Scope {
+        Scope(std::sync::Arc::downgrade(&self.owner))
+    }
+    pub fn retire(&mut self) {
+        self.owner = std::sync::Arc::new(());
+    }
+    pub fn accepts(&self, stamp: &Scope) -> bool {
+        self.scope().0.ptr_eq(&stamp.0)
+    }
+
+    pub fn update_scoped(&mut self, stamp: &Scope, message: Message) -> Task<Message> {
+        if !self.accepts(stamp) {
+            return Task::none();
+        }
+        self.update(message)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let stamp = self.scope();
         match message {
             Message::RefreshApps(_) => {
                 self.loading = true;
@@ -98,6 +126,9 @@ impl UtilitiesScreen {
                     std::thread::spawn(move || {
                         let rt = tokio::runtime::Runtime::new().unwrap();
                         let result = rt.block_on(async move {
+                            if !stamp.live() {
+                                return Err("Selection changed".into());
+                            }
                             device
                                 .installed_apps()
                                 .await
@@ -148,6 +179,14 @@ impl UtilitiesScreen {
                     std::thread::spawn(move || {
                         let rt = tokio::runtime::Runtime::new().unwrap();
                         let result = rt.block_on(async move {
+                            #[cfg(windows)]
+                            device
+                                .verify_current_route()
+                                .await
+                                .map_err(|_| "Device changed".to_owned())?;
+                            if !stamp.live() {
+                                return Err("Selection changed".into());
+                            }
                             if rppairing_enabled {
                                 device
                                     .install_remote_pairing_record(
@@ -198,7 +237,7 @@ impl UtilitiesScreen {
                         let rt = tokio::runtime::Runtime::new().unwrap();
                         let result = rt.block_on(async move {
                             device
-                                .pair()
+                                .pair_when(|| stamp.live())
                                 .await
                                 .map_err(|e| format!("Failed to pair: {}", e))
                         });
@@ -398,5 +437,30 @@ mod wireless_tests {
         let wifi = Connection::Network(Ipv4Addr::LOCALHOST.into());
         assert!(!screen(wifi).can_request_trust());
         assert!(!UtilitiesScreen::new(None).can_request_trust());
+    }
+    #[test]
+    fn retired_result_and_action_do_not_populate_or_authorize_another_screen() {
+        let fake = |id: u32| Device {
+            name: "Synthetic phone".into(),
+            udid: format!("fixture-{id}"),
+            device_id: id,
+            usbmuxd_device: None,
+            is_mac: false,
+        };
+        let a = UtilitiesScreen::new(Some(fake(1)));
+        let mut b = UtilitiesScreen::new(Some(fake(2)));
+        let old = a.scope();
+        let _ = b.update_scoped(&old, Message::AppsLoaded(Err("stale".into())));
+        let _ = b.update_scoped(&old, Message::PairResult(Ok(())));
+        let _ = b.update_scoped(&old, Message::InstallPairingResult("old".into(), Ok(())));
+        let _ = b.update_scoped(&old, Message::Trust);
+        assert!(b.status_message.is_none() && b.app_statuses.is_empty() && !b.trust_loading);
+        drop(a);
+        assert!(!old.live());
+        let current = b.scope();
+        let _ = b.update_scoped(&current, Message::PairResult(Err("current".into())));
+        assert_eq!(b.status_message.as_ref().unwrap().text, "current");
+        b.retire();
+        assert!(!current.live());
     }
 }

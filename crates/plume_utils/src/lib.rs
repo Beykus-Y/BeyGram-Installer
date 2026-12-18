@@ -5,6 +5,8 @@ mod options;
 mod package;
 mod signer;
 mod tweak;
+#[cfg(any(windows, test))]
+pub mod windows_route;
 
 use std::path::Path;
 

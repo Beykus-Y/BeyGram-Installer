@@ -14,8 +14,22 @@ pub(crate) enum Probe {
     Failed,
 }
 
+/// An explicit selection authorizes only this generation, not a mutable slot.
+#[derive(Clone, Debug)]
+pub(crate) struct RouteLease {
+    current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    value: u64,
+}
+
+impl RouteLease {
+    pub fn valid(&self) -> bool {
+        self.current.load(std::sync::atomic::Ordering::Acquire) == self.value
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Recovery {
+    authority: std::sync::Arc<std::sync::atomic::AtomicU64>,
     preferred_udid: Option<String>,
     needs_choice: bool,
     epoch: u64,
@@ -84,6 +98,17 @@ fn supported_routes(mut routes: Vec<UsbmuxdDevice>) -> Vec<UsbmuxdDevice> {
 }
 
 impl Recovery {
+    pub fn lease(&self) -> RouteLease {
+        RouteLease {
+            current: self.authority.clone(),
+            value: self.authority.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn retire_authority(&mut self) {
+        self.authority
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.invalidate();
+    }
     fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.probe = Probe::Idle;
@@ -92,7 +117,7 @@ impl Recovery {
     pub fn remember(&mut self, device: &Device) {
         self.preferred_udid = Some(device.udid.clone());
         self.needs_choice = false;
-        self.invalidate();
+        self.retire_authority();
     }
 
     pub fn apply(
@@ -102,7 +127,7 @@ impl Recovery {
         selected: Option<&Device>,
     ) -> (Option<Device>, HashMap<String, Device>) {
         self.online = Some(online);
-        self.invalidate();
+        self.retire_authority();
         let mut preferred = HashMap::<String, Device>::new();
         if !online {
             return (None, preferred);
@@ -164,22 +189,6 @@ impl Recovery {
     }
 }
 
-async fn read_value(client: &mut idevice::lockdown::LockdownClient, key: &str) -> Option<String> {
-    let value = client.get_value(Some(key), None).await.ok()?;
-    value.as_string().map(str::to_owned)
-}
-
-#[cfg(windows)]
-async fn read_route_value(route: &UsbmuxdDevice, key: &str) -> Option<String> {
-    use idevice::IdeviceService;
-    use idevice::lockdown::LockdownClient;
-    use idevice::usbmuxd::UsbmuxdAddr;
-
-    let provider = route.to_provider(UsbmuxdAddr::default(), "BeyGramDiscovery");
-    let mut client = LockdownClient::connect(&provider).await.ok()?;
-    read_value(&mut client, key).await
-}
-
 #[cfg(windows)]
 pub(crate) async fn run(tx: iced::futures::channel::mpsc::UnboundedSender<crate::screen::Message>) {
     use crate::screen::Message;
@@ -197,7 +206,9 @@ pub(crate) async fn run(tx: iced::futures::channel::mpsc::UnboundedSender<crate:
         })
         .await;
         let (online, routes, delay) = match listed {
-            Ok(Ok(list)) => (true, supported_routes(list), retry.healthy()),
+            Ok(Ok(list)) if list.len() <= plume_utils::windows_route::MAX_RECORDS => {
+                (true, supported_routes(list), retry.healthy())
+            }
             _ => (false, Vec::new(), retry.failed()),
         };
         let same = was_online == Some(online)
@@ -216,7 +227,10 @@ pub(crate) async fn run(tx: iced::futures::channel::mpsc::UnboundedSender<crate:
                     return device.clone();
                 }
                 // The picker needs a name, not the complete device properties.
-                let read = read_route_value(&route, "DeviceName");
+                let read = plume_utils::windows_route::read_property(
+                    &route,
+                    plume_utils::windows_route::Property::Name,
+                );
                 let name = timeout(Duration::from_secs(2), read)
                     .await
                     .ok()
@@ -267,7 +281,11 @@ pub(crate) async fn probe(device: Device) -> bool {
                     rt.block_on(async {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             let route = raw(&device)?;
-                            let value = read_route_value(route, "UniqueDeviceID").await;
+                            let value = plume_utils::windows_route::read_property(
+                                route,
+                                plume_utils::windows_route::Property::Identity,
+                            )
+                            .await;
                             Some(matching_reply(&device.udid, value.as_deref()))
                         })
                         .await
@@ -326,6 +344,21 @@ mod tests {
         assert_eq!(map["a"].device_id, 1);
         assert_eq!(map["b"].device_id, 2);
         assert!(recovery.begin(&wireless, &next).is_some());
+    }
+
+    #[test]
+    fn changing_selection_or_transport_revokes_even_a_previously_authorized_target() {
+        let a = device("a", 3, wifi(3));
+        let b = device("b", 4, wifi(4));
+        let mut recovery = Recovery::default();
+        recovery.remember(&a);
+        let before = recovery.lease();
+        assert!(before.valid());
+        recovery.remember(&b);
+        assert!(!before.valid());
+        let next = recovery.lease();
+        recovery.apply(false, &[], Some(&b));
+        assert!(!next.valid());
     }
 
     #[test]
@@ -419,48 +452,5 @@ mod tests {
         }
         assert_eq!(timing.healthy().as_secs(), 5);
         assert_eq!(timing.failed().as_secs(), 1);
-    }
-
-    #[test]
-    fn normal_lockdown_roundtrip_requests_only_one_property_and_never_pairs() {
-        use idevice::{Idevice, lockdown::LockdownClient};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let cases = [
-                ("UniqueDeviceID", "fixture-a"),
-                ("DeviceName", "Fixture phone"),
-            ];
-            for (key, reply) in cases {
-                let (client, mut peer) = tokio::io::duplex(8192);
-                let mut client = LockdownClient::new(Idevice::new(Box::new(client), "fixture"));
-                let exchange = async {
-                    let len = peer.read_u32().await.unwrap();
-                    assert!(len < 4096);
-                    let mut bytes = vec![0; len as usize];
-                    peer.read_exact(&mut bytes).await.unwrap();
-                    let dict: plist::Dictionary = plist::from_bytes(&bytes).unwrap();
-                    let field = |name| dict.get(name).and_then(plist::Value::as_string);
-                    assert_eq!(field("Request"), Some("GetValue"));
-                    assert_eq!(field("Key"), Some(key));
-                    assert_eq!(dict.len(), 3); // Request, Key, Label. No credentials.
-                    let mut response = plist::Dictionary::new();
-                    response.insert("Value".into(), reply.into());
-                    let mut packet = Vec::new();
-                    plist::Value::Dictionary(response)
-                        .to_writer_xml(&mut packet)
-                        .unwrap();
-                    peer.write_u32(packet.len() as u32).await.unwrap();
-                    peer.write_all(&packet).await.unwrap();
-                };
-                let fetch = read_value(&mut client, key);
-                let (value, ()) = futures::future::join(fetch, exchange).await;
-                assert_eq!(value.as_deref(), Some(reply));
-            }
-        });
     }
 }
