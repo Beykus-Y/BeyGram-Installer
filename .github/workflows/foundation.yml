@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# A pushed correction supersedes only the older check of this same PR.
+concurrency:
+  group: foundation-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   workspace:
     name: Workspace on ${{ matrix.os }}

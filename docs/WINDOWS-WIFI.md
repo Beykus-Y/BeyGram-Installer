@@ -6,6 +6,7 @@ BeyGram Installer asks the local Apple device service for its inventory. A Wi-Fi
 
 ## Behavior
 
+- Initial Trust in Windows Utilities is available only for a USB target. Merely seeing a Wi-Fi handle never initiates pairing.
 - This recovery path runs only on Windows and uses the existing local mux. No LAN scanning, inbound socket, raw-IP pairing, copying pairing records, daemon installation, service configuration, or credential entry.
 - One local inventory read every 5 seconds in normal operation; bounded retry delays of 1, 2, 4, 8, 16, then 30 seconds on service failures. Failed inventory invalidates stale routes. The watch restarts from current inventory after a sleep/service restart, even if the original disconnect event was lost.
 - Route the existing refresh map by exact OS-reported device identity; prefer USB when both transports are present. The GUI retains its selected endpoint when available, otherwise switches only to the same device. The remembered choice lives only in this process. Multiple phones at cold start require explicit selection.

@@ -17,6 +17,7 @@ pub(crate) enum Probe {
 #[derive(Default)]
 pub(crate) struct Recovery {
     preferred_udid: Option<String>,
+    needs_choice: bool,
     epoch: u64,
     pub online: Option<bool>,
     pub probe: Probe,
@@ -26,7 +27,7 @@ fn raw(device: &Device) -> Option<&UsbmuxdDevice> {
     device.usbmuxd_device.as_ref()
 }
 
-fn is_usb(device: &Device) -> bool {
+pub(crate) fn is_usb(device: &Device) -> bool {
     raw(device).is_some_and(|d| d.connection_type == Connection::Usb)
 }
 
@@ -90,6 +91,7 @@ impl Recovery {
 
     pub fn remember(&mut self, device: &Device) {
         self.preferred_udid = Some(device.udid.clone());
+        self.needs_choice = false;
         self.invalidate();
     }
 
@@ -115,8 +117,12 @@ impl Recovery {
                 *slot = device.clone();
             }
         }
-        if self.preferred_udid.is_none() && preferred.len() == 1 {
-            self.preferred_udid = preferred.keys().next().cloned();
+        if self.preferred_udid.is_none() {
+            if preferred.len() > 1 {
+                self.needs_choice = true;
+            } else if !self.needs_choice {
+                self.preferred_udid = preferred.keys().next().cloned();
+            }
         }
         let current = self.preferred_udid.as_ref().and_then(|id| {
             selected
@@ -352,6 +358,7 @@ mod tests {
         let all = [a.clone(), b.clone()];
         let mut recovery = Recovery::default();
         assert!(recovery.apply(true, &all, None).0.is_none());
+        assert!(recovery.apply(true, &all[..1], None).0.is_none());
         let first = crate::screen::DeviceChoice::from(&a);
         let second = crate::screen::DeviceChoice::from(&b);
         assert_eq!(first.to_string(), second.to_string());
@@ -424,7 +431,10 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let cases = [("UniqueDeviceID", "fixture-a"), ("DeviceName", "Fixture phone")];
+            let cases = [
+                ("UniqueDeviceID", "fixture-a"),
+                ("DeviceName", "Fixture phone"),
+            ];
             for (key, reply) in cases {
                 let (client, mut peer) = tokio::io::duplex(8192);
                 let mut client = LockdownClient::new(Idevice::new(Box::new(client), "fixture"));

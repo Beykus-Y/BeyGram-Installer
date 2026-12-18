@@ -185,6 +185,9 @@ impl UtilitiesScreen {
                 }
             }
             Message::Trust => {
+                if self.trust_loading || !self.can_request_trust() {
+                    return Task::none();
+                }
                 self.trust_loading = true;
                 self.status_message = None;
                 if let Some(device) = &self.device {
@@ -275,6 +278,8 @@ impl UtilitiesScreen {
 
             let trust_button_text = if self.trust_loading {
                 t!("utilities_pairing")
+            } else if !self.can_request_trust() {
+                t!("wireless_pair_usb_only")
             } else {
                 t!("utilities_trust_device")
             };
@@ -282,7 +287,7 @@ impl UtilitiesScreen {
             content = content.push(
                 row![
                     button(text(trust_button_text).align_x(Center))
-                        .on_press_maybe(if self.trust_loading {
+                        .on_press_maybe(if self.trust_loading || !self.can_request_trust() {
                             None
                         } else {
                             Some(Message::Trust)
@@ -347,7 +352,51 @@ impl UtilitiesScreen {
         container(scrollable(content)).into()
     }
 
+    pub(super) fn can_request_trust(&self) -> bool {
+        let Some(device) = self.device.as_ref().filter(|d| !d.is_mac) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            crate::windows_discovery::is_usb(device)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = device;
+            true
+        }
+    }
+
     fn app_key(app: &SignerAppReal) -> String {
         app.bundle_id.clone().unwrap_or_else(|| app.app.to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod wireless_tests {
+    use super::*;
+    use idevice::usbmuxd::{Connection, UsbmuxdDevice};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn only_a_usb_target_can_request_initial_trust() {
+        let screen = |transport| {
+            let record = UsbmuxdDevice {
+                udid: "test-phone".into(),
+                device_id: 7,
+                connection_type: transport,
+            };
+            UtilitiesScreen::new(Some(Device {
+                name: "test".into(),
+                udid: record.udid.clone(),
+                device_id: record.device_id,
+                usbmuxd_device: Some(record),
+                is_mac: false,
+            }))
+        };
+        assert!(screen(Connection::Usb).can_request_trust());
+        let wifi = Connection::Network(Ipv4Addr::LOCALHOST.into());
+        assert!(!screen(wifi).can_request_trust());
+        assert!(!UtilitiesScreen::new(None).can_request_trust());
     }
 }
