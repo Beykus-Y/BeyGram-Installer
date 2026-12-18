@@ -203,7 +203,6 @@ impl Recovery {
 pub(crate) async fn run(tx: iced::futures::channel::mpsc::UnboundedSender<crate::screen::Message>) {
     use crate::screen::Message;
     use futures::{StreamExt, stream};
-    use idevice::usbmuxd::UsbmuxdConnection;
     use tokio::time::{sleep, timeout};
 
     let mut previous: Vec<Device> = Vec::new();
@@ -211,15 +210,10 @@ pub(crate) async fn run(tx: iced::futures::channel::mpsc::UnboundedSender<crate:
     let mut retry = Retry::default();
     while !tx.is_closed() {
         // This is a fixed localhost mux, not an address from a device/setting.
-        let listed = timeout(Duration::from_secs(4), async {
-            UsbmuxdConnection::default().await?.get_devices().await
-        })
-        .await;
+        let listed = plume_utils::windows_route::list_local_devices().await;
         let (online, routes, delay) = match listed {
-            Ok(Ok(list)) if list.len() <= plume_utils::windows_route::MAX_RECORDS => {
-                (true, supported_routes(list), retry.healthy())
-            }
-            _ => (false, Vec::new(), retry.failed()),
+            Some(list) => (true, supported_routes(list), retry.healthy()),
+            None => (false, Vec::new(), retry.failed()),
         };
         let same = was_online == Some(online)
             && routes.len() == previous.len()

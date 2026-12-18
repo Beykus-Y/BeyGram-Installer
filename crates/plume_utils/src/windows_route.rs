@@ -1,13 +1,16 @@
 //! Bound and bind the local Windows transport used by discovery and device actions.
 use crate::{Device, Error};
 use idevice::provider::IdeviceProvider;
-use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
+use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
 use idevice::{Idevice, ReadWrite, lockdown::LockdownClient};
 use idevice::{IdeviceError, pairing_file::PairingFile, provider::UsbmuxdProvider};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const MAX_RECORDS: usize = 64;
+#[path = "windows_inventory.rs"]
+mod inventory;
+use inventory::MAX_RECORDS;
+pub use inventory::list_local_devices;
 const MAX_PROPERTY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
@@ -114,8 +117,7 @@ pub(crate) async fn verified_lockdown(
         if route.device_id != device.device_id {
             return Err(changed());
         }
-        let mut mux = UsbmuxdConnection::default().await.map_err(|_| changed())?;
-        let devices = mux.get_devices().await.map_err(|_| changed())?;
+        let devices = list_local_devices().await.ok_or_else(changed)?;
         if !present(route, &device.udid, &devices, usb) {
             return Err(changed());
         }
