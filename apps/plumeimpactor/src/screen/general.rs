@@ -267,6 +267,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_package_does_not_navigate_and_metadata_only_retry_reaches_review() {
+        use iced::futures::{StreamExt, executor::block_on};
+        use iced_runtime::{Action, task::into_stream};
+        use plume_utils::PlistInfoTrait;
+        use std::{fs, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let temp = tempfile::tempdir().unwrap();
+        let truncated = temp.path().join("truncated.ipa");
+        fs::write(&truncated, b"PK\x03\x04").unwrap();
+
+        let missing_metadata = temp.path().join("missing-metadata.ipa");
+        ZipWriter::new(fs::File::create(&missing_metadata).unwrap())
+            .finish()
+            .unwrap();
+
+        let mut screen = GeneralScreen::new();
+        for path in [truncated, missing_metadata] {
+            let task = screen.update(Message::FileSelected(Some(path)));
+            assert!(into_stream(task).is_none());
+            assert_eq!(screen.import_failure, Some(ImportFailure::UnreadablePackage));
+        }
+
+        let corrected = temp.path().join("metadata-only.ipa");
+        let mut zip = ZipWriter::new(fs::File::create(&corrected).unwrap());
+        zip.start_file("Payload/Fixture.app/Info.plist", SimpleFileOptions::default())
+            .unwrap();
+        let metadata = plist::Dictionary::from_iter([("CFBundleIdentifier", "test.fixture")]);
+        let mut xml = Vec::new();
+        plist::to_writer_xml(&mut xml, &metadata).unwrap();
+        zip.write_all(&xml).unwrap();
+        drop(zip.finish().unwrap());
+
+        let task = screen.update(Message::FilesDropped(vec![corrected]));
+        let mut stream = into_stream(task).expect("retry should emit a review message");
+        let message = block_on(stream.next());
+        let Some(Action::Output(Message::NavigateToInstaller(package))) = message else {
+            panic!("retry must navigate to review, not install");
+        };
+        let bundle_identifier = package.get_bundle_identifier();
+        package.remove_package_stage();
+        assert_eq!(bundle_identifier.as_deref(), Some("test.fixture"));
+        assert_eq!(screen.import_failure, None);
+        assert!(block_on(stream.next()).is_none());
+    }
+
     fn target(transport: Option<Connection>, is_mac: bool) -> Device {
         Device {
             name: "Synthetic test target".into(),

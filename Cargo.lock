@@ -5822,6 +5822,7 @@ dependencies = [
  "futures",
  "gtk",
  "iced",
+ "iced_runtime",
  "idevice",
  "image",
  "log",
@@ -5846,6 +5847,7 @@ dependencies = [
  "uuid",
  "wgpu",
  "winresource",
+ "zip",
 ]
 
 [[package]]
