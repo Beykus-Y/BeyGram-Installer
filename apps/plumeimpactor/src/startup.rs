@@ -121,4 +121,47 @@ mod exclusive_start_tests {
             Ok(19)
         );
     }
+    /// The child is only the Rust test harness. No GUI, daemon, IPC listener,
+    /// autostart entry, pairing material, or user account is involved.
+    #[cfg(windows)]
+    #[test]
+    fn windows_second_process_is_not_admitted_while_fixture_owner_lives() {
+        use single_instance::SingleInstance;
+        const ENV: &str = "BEYGRAM_QA_FIXTURE_INSTANCE";
+        const PREFIX: &str = "BeyGram-Installer-qa-owner-";
+        const MARKER: &str = "fixture observed other owner";
+        if let Ok(key) = std::env::var(ENV) {
+            assert!(key.starts_with(PREFIX));
+            let out = with_windows_owner(
+                SingleInstance::new(&key),
+                SingleInstance::is_single,
+                || "unexpected owner",
+                || MARKER,
+            )
+            .expect("read temporary Windows owner");
+            assert_eq!(out, MARKER);
+            println!("{MARKER}");
+            return;
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let key = format!("{PREFIX}{}-{unique}", std::process::id());
+        let owner = SingleInstance::new(&key).expect("acquire temporary Windows owner");
+        assert!(owner.is_single());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "startup::exclusive_start_tests::windows_second_process_is_not_admitted_while_fixture_owner_lives", "--nocapture"])
+            .env(ENV, &key)
+            .output().expect("run second copy of this test harness");
+        assert!(
+            child.status.success(),
+            "child test failed: {:?}",
+            child.status
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains(MARKER));
+        drop(owner);
+        let next = SingleInstance::new(&key).expect("acquire released owner");
+        assert!(next.is_single());
+    }
 }
