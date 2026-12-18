@@ -16,6 +16,8 @@ use iced::{Element, Subscription, Task};
 use plume_store::AccountStore;
 use plume_utils::{Device, SignerOptions};
 
+use std::io::ErrorKind;
+
 use crate::subscriptions;
 use crate::tray::ImpactorTray;
 use crate::{appearance, defaults};
@@ -23,6 +25,15 @@ use windows::login_window;
 
 static REFRESH_DAEMON_DEVICES: std::sync::OnceLock<crate::refresh::ConnectedDevices> =
     std::sync::OnceLock::new();
+
+fn local_copy_cleanup_reason(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::PermissionDenied => "permission denied",
+        ErrorKind::NotFound => "local copy no longer found",
+        ErrorKind::DirectoryNotEmpty => "directory is not empty",
+        _ => "I/O error",
+    }
+}
 
 pub fn set_refresh_daemon_devices(devices: crate::refresh::ConnectedDevices) {
     let _ = REFRESH_DAEMON_DEVICES.set(devices);
@@ -722,14 +733,13 @@ impl Impactor {
                             let app_path_buf = app.path.clone();
                             std::thread::spawn(move || {
                                 if app_path_buf.exists() {
-                                    if let Err(e) = std::fs::remove_dir_all(&app_path_buf) {
+                                    if let Err(error) = std::fs::remove_dir_all(&app_path_buf) {
                                         log::error!(
-                                            "Failed to delete app at {:?}: {}",
-                                            app_path_buf,
-                                            e
+                                            "Could not remove local app copy: {}",
+                                            local_copy_cleanup_reason(error.kind())
                                         );
                                     } else {
-                                        log::info!("Deleted app at {:?}", app_path_buf);
+                                        log::info!("Removed local app copy");
                                     }
                                 }
                             });
@@ -993,5 +1003,23 @@ impl Impactor {
         } else {
             Task::none()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forget_app_cleanup_reports_the_error_kind_without_private_details() {
+        let marker = "/home/private-user/archive.ipa tester@example.invalid device-fixture";
+        let denied = std::io::Error::new(ErrorKind::PermissionDenied, marker);
+        let other = std::io::Error::other(marker);
+
+        assert_eq!(
+            local_copy_cleanup_reason(denied.kind()),
+            "permission denied"
+        );
+        assert_eq!(local_copy_cleanup_reason(other.kind()), "I/O error");
     }
 }
